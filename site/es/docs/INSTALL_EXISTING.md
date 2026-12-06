@@ -4,29 +4,21 @@ lang: es
 translation_key: INSTALL_EXISTING
 title: Instala pg_local_cache en PostgreSQL 14–18
 seo_title: Instala pg_local_cache en PostgreSQL 14–18
-description: Instala un paquete Debian o RPM verificado, usa PGXN o PGXS, configura preload, reinicia PostgreSQL e inicializa, actualiza o desinstala pg_local_cache.
-section: Instalación
+description: Instala paquetes Debian o RPM verificados, compila con PGXN o PGXS, configura shared_preload_libraries y mTLS, e inicializa pg_local_cache.
+section: Primeros pasos
 permalink: /es/docs/INSTALL_EXISTING.html
-last_modified_at: "2026-10-05"
+last_modified_at: "2026-12-06"
 ---
 
-# Instala pg_local_cache en un servidor PostgreSQL existente {#install-pg_local_cache-on-an-existing-postgresql-server}
+# Instala en PostgreSQL 14–18 {#install-pg_local_cache-on-an-existing-postgresql-server}
 
-Esta guía cubre Linux con PostgreSQL 14–18. La instalación y configuración requieren privilegios de superusuario de la base de datos. Añadir la extensión a <code>shared_preload_libraries</code> requiere reiniciar PostgreSQL una vez.
+`pg_local_cache` se ejecuta en Linux con PostgreSQL 14–18. La instalación requiere privilegios de superusuario de la base de datos, y cargar el módulo de memoria compartida mediante `shared_preload_libraries` requiere un reinicio de PostgreSQL.
 
-## 1. Requisitos {#choose-an-installation-path}
+## 1. Instala el binario {#fast-binary-install}
 
-Al compilar desde el código fuente, usa el <code>pg_config</code> del servidor de destino. Planifica el reinicio con el servicio u operador que administre el clúster de PostgreSQL.
+### Debian y Ubuntu (`.deb`) {#controlled-binary-install}
 
-## 2. Instala un paquete {#fast-binary-install}
-
-Descarga el paquete y <code>SHA256SUMS</code> para la versión principal de PostgreSQL y la arquitectura correspondientes desde la misma [versión de GitHub](https://github.com/profundium/pg_local_cache/releases).
-
-### Debian y Ubuntu {#controlled-binary-install}
-
-Descarga <code>postgresql-&lt;major&gt;-pg-local-cache_&lt;version&gt;-1_&lt;arch&gt;.deb</code>. Los paquetes se compilan en Debian 12 y requieren glibc 2.36 o posterior. El manifiesto enumera todos los archivos de la versión; usa <code>--ignore-missing</code> si solo descargas algunos.
-
-Verifica la suma de comprobación y la procedencia de la compilación; después, instala:
+Los paquetes `.deb` de cada versión están pensados para Debian 12+ (`glibc >= 2.36`). Descarga `postgresql-<major>-pg-local-cache_<version>-1_<arch>.deb` y `SHA256SUMS` desde [GitHub Releases](https://github.com/profundium/pg_local_cache/releases), verifica las sumas de comprobación y la atestación de compilación, e instala:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
@@ -34,17 +26,9 @@ gh attestation verify <file>.deb --repo profundium/pg_local_cache
 sudo apt install ./<file>.deb
 ```
 
-### RHEL, Rocky Linux y AlmaLinux 9
+### RHEL, Rocky Linux y AlmaLinux 9 (`.rpm`)
 
-Estos RPM requieren PostgreSQL de PGDG con la misma versión principal. Configura
-el [repositorio Yum de PGDG](https://www.postgresql.org/download/linux/redhat/)
-para tu versión de EL y la versión principal de PostgreSQL, e instala desde PGDG
-`postgresql<major>-server` antes del paquete de la extensión. El RPM se instala
-en `/usr/pgsql-<major>`. Los paquetes de PostgreSQL de la distribución usan
-nombres, rutas y servicios distintos; para esos servidores, sigue las
-[instrucciones de compilación desde el código fuente](#build-from-source).
-
-Descarga el <code>.rpm</code> correspondiente a la versión principal de PostgreSQL y a la arquitectura. Verifícalo e instálalo:
+Los paquetes RPM requieren los paquetes de servidor PostgreSQL de PGDG (`postgresql<major>-server` desde [PGDG Yum](https://www.postgresql.org/download/linux/redhat/)) e instalan en `/usr/pgsql-<major>`. Si tu servidor usa paquetes PostgreSQL del proveedor del sistema operativo en lugar de PGDG, [compila desde el código fuente](#build-from-source).
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
@@ -52,48 +36,33 @@ gh attestation verify <file>.rpm --repo profundium/pg_local_cache
 sudo dnf install ./<file>.rpm
 ```
 
-### PGXN
+### PGXN o código fuente (PGXS) {#build-from-source}
 
-Instala el cliente PGXN, los encabezados de desarrollo del servidor PostgreSQL
-de destino, un compilador de C y GNU Make. Indica el <code>pg_config</code> del
-servidor; PGXN usa el primero que encuentra en <code>PATH</code> si no se indica.
-La fase de instalación requiere privilegios de root. Consulta las
-[opciones de instalación de PGXN](https://pgxn.github.io/pgxnclient/usage.html#pgxn-install).
+Instala las cabeceras de desarrollo del servidor PostgreSQL (`postgresql-server-dev-<major>` o `postgresql<major>-devel`), un compilador de C y GNU Make, y apunta `pg_config` al clúster de destino:
 
 ```bash
+# Via PGXN
 pgxn install --pg_config /path/to/pg_config --sudo sudo pg_local_cache
-```
 
-### Compila desde el código fuente {#build-from-source}
-
-Instala los encabezados de desarrollo de la versión de PostgreSQL de destino, un compilador de C y GNU Make. Compila e instala la extensión con el <code>pg_config</code> de esa versión:
-
-```bash
+# Or build from source (PGXS)
 make PG_CONFIG=/path/to/pg_config && \
   sudo make PG_CONFIG=/path/to/pg_config install
 ```
 
-## 3. Configura <code>postgresql.conf</code> {#configure-before-restart}
+## 2. Configura `postgresql.conf` antes del reinicio {#configure-before-restart}
 
-Conserva las entradas existentes de `shared_preload_libraries` y añade
-`pg_local_cache`. Sustituye `app` por el nombre de la base de datos que atenderá
-la extensión.
+Añade `pg_local_cache` a `shared_preload_libraries` (conservando las extensiones precargadas existentes), define la única base de datos de destino (`pg_local_cache.database`) y configura un rol worker dedicado y un archivo de token.
 
-### Configurar el listener RESP {#enable-optional-resp2}
+Para tráfico fuera de loopback, activa TLS nativo de RESP (requiere PostgreSQL compilado con OpenSSL). El TLS de RESP usa los ajustes `pg_local_cache.tls_*` en lugar de los `ssl_*` de SQL de PostgreSQL:
 
-Configura el listener RESP con un rol worker dedicado, un archivo de token
-protegido y TLS nativo. La configuración siguiente activa mTLS al confiar en una
-CA de cliente. TLS nativo para RESP requiere PostgreSQL compilado con soporte de
-OpenSSL.
-
-```conf
+```ini
 shared_preload_libraries = 'pg_local_cache'
 pg_local_cache.database = 'app'
 pg_local_cache.role = 'local_cache_worker'
 pg_local_cache.port = 6380
 pg_local_cache.bind_address = '10.0.0.10'
 pg_local_cache.auth_token_file = '/secure/path/token'
-pg_local_cache.cache_entries = 16384
+pg_local_cache.cache_entries = 262144
 pg_local_cache.memory_budget_mb = 384
 pg_local_cache.tls = on
 pg_local_cache.tls_cert_file = '/secure/path/resp.crt'
@@ -103,50 +72,34 @@ pg_local_cache.tls_min_protocol_version = 'TLSv1.2'
 pg_local_cache.allow_plaintext_network = off
 ```
 
-Sustituye `10.0.0.10` por una dirección accesible para los clientes. TLS está
-desactivado de forma predeterminada; para activarlo se necesitan el certificado
-y la clave del servidor. Esta configuración protege con TLS un listener RESP
-fuera de loopback y verifica certificados de cliente mediante la CA. Para usar
-TLS con autenticación solo del servidor, deja vacío `pg_local_cache.tls_ca_file`
-y omite los certificados de cliente. TLS para RESP es independiente de los
-ajustes `ssl_*` de PostgreSQL. Sin TLS, un listener fuera de loopback requiere
-`pg_local_cache.allow_plaintext_network = on`; limita esta opción explícita a
-una red de confianza.
+Restricciones clave que se validan al arrancar:
+- **Permisos de la clave privada y del archivo de token**: propiedad del usuario del sistema operativo de PostgreSQL con modo `0600` (o `0400` para archivos de token), o propiedad de root con modo `0640` legible por el grupo de PostgreSQL.
+- **Texto claro fuera de loopback**: se rechaza salvo que `pg_local_cache.allow_plaintext_network = on` y el token de autenticación tenga al menos 32 bytes.
+- **TLS solo de servidor**: omite `pg_local_cache.tls_ca_file` si no necesitas certificados de cliente (mTLS).
 
-La clave privada debe seguir la [regla de PostgreSQL para claves de
-servidor](https://www.postgresql.org/docs/current/ssl-tcp.html): modo `0600` si
-pertenece al usuario del sistema operativo de PostgreSQL, o propiedad de root
-con modo `0640` y lectura para el grupo del servidor.
+Consulta [Disposición de memoria y GUCs](TECHNICAL.md#shared-memory-and-configuration) antes de ajustar presupuestos o `max_clients`.
 
-La clave privada debe seguir la [regla de PostgreSQL para claves de servidor](https://www.postgresql.org/docs/current/ssl-tcp.html): modo `0600` si pertenece al usuario del sistema operativo de PostgreSQL, o propiedad de root con modo `0640` y lectura para el grupo del servidor.
+## 3. Reinicia PostgreSQL
 
-Dimensiona conjuntamente las entradas de caché, los estados de relación, los
-workers y los clientes, además de `memory_budget_mb`. Consulta las recomendaciones
-de capacidad y memoria en la [referencia técnica](TECHNICAL.md#shared-memory-and-configuration).
-
-## 4. Reinicia PostgreSQL
-
-Usa el servicio u operador que administra el clúster. Con systemd:
+Reinicia con tu gestor de clústeres para que el postmaster reserve la memoria compartida y lance los background workers:
 
 ```bash
-# Debian and Ubuntu
+# Debian / Ubuntu
 sudo systemctl restart postgresql@<major>-main
-# RHEL, Rocky Linux, and AlmaLinux
+
+# RHEL / Rocky / Alma
 sudo systemctl restart postgresql-<major>
-```
 
-En Patroni, cambia la configuración del clúster y reinícialo mediante Patroni:
-
-```bash
+# Patroni
 patronictl edit-config <cluster>
 patronictl restart <cluster>
 ```
 
-Para Kubernetes, crea una imagen de PostgreSQL personalizada que incluya el paquete correspondiente y despliega mediante tu operador. Las imágenes de extensión para CloudNativePG están previstas.
+En Kubernetes, incluye el paquete de extensión correspondiente en la imagen de tu contenedor PostgreSQL y actualiza el clúster mediante tu operador.
 
-## 5. Inicializa {#initialize-a-source-installation}
+## 4. Crea la extensión, el rol worker y las asignaciones de tablas {#initialize-a-source-installation}
 
-Conéctate a la base de datos configurada como superusuario de la base de datos. Crea la extensión y un rol worker dedicado; después, concédele acceso a los metadatos:
+Conéctate a `pg_local_cache.database` como superusuario. Crea un rol worker sin superusuario con `LOGIN` y privilegios mínimos:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_local_cache;
@@ -155,49 +108,43 @@ CREATE ROLE local_cache_worker LOGIN NOINHERIT NOSUPERUSER
 GRANT CONNECT ON DATABASE app TO local_cache_worker;
 GRANT USAGE ON SCHEMA local_cache TO local_cache_worker;
 GRANT SELECT ON TABLE local_cache.mapping TO local_cache_worker;
+GRANT SELECT ON TABLE public.items TO local_cache_worker;
 ```
 
-Mantén el rol worker separado de los propietarios de tablas de la aplicación. Asocia cada tabla permanente con una clave primaria compatible:
-
 ### Asocia una tabla {#attach-a-table}
+
+Asocia tablas heap permanentes elegibles (`attach_table` instala los triggers propios de la extensión y registra la disposición de la clave primaria en `local_cache.mapping`):
 
 ```sql
 SELECT local_cache.attach_table('public.items'::regclass);
 ```
 
-### Comprueba el estado {#verify-cold-fill-and-warm-hit}
+### Verifica el estado {#verify-cold-fill-and-warm-hit}
+
+Verifica el arranque de los workers y la convergencia de las asignaciones:
 
 ```sql
 SELECT local_cache.health();
 ```
 
-Confirma que la extensión está lista y que las asociaciones están actualizadas.
+Si modificas las columnas o la clave primaria de una tabla asociada mediante DDL, ejecuta `SELECT local_cache.reconcile_table('public.items'::regclass);` (o `local_cache.reconcile_all()`).
 
-## 6. Actualiza {#recover-a-failed-binary-install}
+## 5. Actualiza o desinstala {#recover-a-failed-binary-install}
 
-Para actualizar de 3.0.0 a 3.1.0, sigue la [guía de actualización](UPGRADING.md). Si usas 2.x, sigue primero la ruta encadenada de la guía pasando por 3.0.0 hasta 3.1.0.
-Migra las aplicaciones de SQL `mget` a RESP `MGET`, instala el paquete
-3.1.0 correspondiente, reinicia PostgreSQL y actualiza la extensión en cada
-base de datos donde esté instalada:
+Para actualizar de 3.0.0 a 3.1.0 hay que sustituir el binario y reiniciar PostgreSQL; consulta la [guía de actualización](UPGRADING.md).
 
-```sql
-ALTER EXTENSION pg_local_cache UPDATE;
-```
+### Desinstala {#troubleshooting}
 
-## 7. Desinstala {#troubleshooting}
-
-Desasocia todas las tablas y elimina la extensión como superusuario de la base de datos. Quita <code>pg_local_cache</code> de <code>shared_preload_libraries</code>, reinicia PostgreSQL y elimina el paquete con el gestor correspondiente:
+Para eliminar `pg_local_cache` por completo:
 
 ```sql
 SELECT local_cache.detach_table('public.items'::regclass);
 DROP EXTENSION pg_local_cache;
 ```
 
+Después, quita `pg_local_cache` de `shared_preload_libraries`, reinicia PostgreSQL y elimina el paquete del sistema operativo:
+
 ```bash
-sudo apt remove postgresql-<major>-pg-local-cache
-sudo dnf remove pg_local_cache_<major>
+sudo apt remove postgresql-<major>-pg-local-cache   # Debian/Ubuntu
+sudo dnf remove pg_local_cache_<major>             # RHEL/Rocky/Alma
 ```
-
-A continuación, consulta la [referencia técnica](TECHNICAL.md) sobre SQL, memoria, monitorización y seguridad de RESP.
-
-Documentación de 2.x: https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs

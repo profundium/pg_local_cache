@@ -4,107 +4,65 @@ lang: de
 translation_key: UPGRADING
 title: pg_local_cache auf 3.1.0 aktualisieren
 seo_title: "pg_local_cache auf 3.1.0 aktualisieren"
-description: pg_local_cache von 3.0.0 oder 2.x aktualisieren, Kapazitäts- und Worker-Einstellungen für 3.1 prüfen und die Erweiterung nach dem Neustart verifizieren.
-section: Install
+description: pg_local_cache von 3.0.0 oder 2.x auf 3.1.0 aktualisieren, neue Slab- und Worker-Einstellungen prüfen und die neu gestarteten Worker verifizieren.
+section: Einstieg
 permalink: /de/docs/UPGRADING.html
-last_modified_at: "2026-10-06"
+last_modified_at: "2026-12-06"
 ---
 
-# pg_local_cache auf 3.1.0 aktualisieren {#upgrade-pg_local_cache-from-2x-to-310}
+# Auf pg_local_cache 3.1.0 aktualisieren {#upgrade-pg_local_cache-from-2x-to-310}
 
-Version 3.0.0 entfernte die SQL-Funktion `local_cache.mget(regclass, anyarray)`.
-Verwenden Sie authentifiziertes RESP `MGET` für gecachte vollständige Zeilen.
-RESP-Worker verwenden die konfigurierte PostgreSQL-Rolle und übernehmen weder
-SQL-Rechte noch Transaktion oder Snapshot der Anwendung. Verwenden Sie SQL für
-Projektionen, Joins, Zeilensperren und Lesevorgänge mit Semantik der
-Anwendungssitzung. Client-Setup und Schlüsselcodierung beschreibt der
-[RESP-Leitfaden](resp.md).
+Version 3.1.0 ersetzt Zeilen-Slots fester Breite durch eine 64-KiB-Slab-Arena, partitioniert die Cache-Sperren, ergänzt einen allokationsfreien Schnellpfad für Einzelschlüssel-Treffer und stellt relationsgesperrte Fehltreffer pro Worker zurück.
 
 ## Upgrade von 3.0.0 {#upgrade-from-300}
 
-Version 3.1.0 ändert die Shared Library und das Shared-Memory-Layout. Installieren
-Sie das Paket oder die Bibliothek 3.1.0 für die laufende PostgreSQL-Hauptversion
-und starten Sie PostgreSQL neu, bevor Sie sie verwenden. Die SQL-Migration
-`3.0.0--3.1.0` ist wirkungslos: SQL-Objekte, Tabellenzuordnungen und Trigger
-bleiben unverändert. Führen Sie das Extension-Upgrade in jeder Datenbank aus,
-damit Version `3.1.0` vermerkt wird.
+Das SQL-Migrationsskript `3.0.0--3.1.0` ist ein No-op: Katalogtabellen, angebundene Zuordnungen und Trigger ändern sich nicht. Da sich die Shared Library und das Layout des Shared Memory geändert haben, müssen Sie die 3.1.0-Binärdatei installieren und PostgreSQL neu starten.
 
-### Einstellungsänderungen {#setting-changes}
-
-| Einstellung | Verhalten in 3.1.0 |
-|---|---|
-| `pg_local_cache.cache_entries` | Bereich `128`–`16777216` Deskriptoren. Der eingebaute Standardwert `262144` wird anhand des Standardbudgets von 384 MiB berechnet und reserviert mindestens die Hälfte für Arenaseiten. Die tatsächliche Byte-Kapazität hängt von Arena und Zeilengröße ab; beim Überschreiten des Budgets schlägt der Start fehl. |
-| `pg_local_cache.lock_partitions` | Standard `64`; Zweierpotenz von `16` bis `256`. Kleine Caches verwenden weniger Partitionen. |
-| `pg_local_cache.dirty_marker_entries` | Standard `-1` aktiviert automatische Berechnung: `min(16384, max(1024, floor(cache_entries / 4)))`. Expliziter Bereich: `128`–`1048576`. |
-| `pg_local_cache.dirty_marker_memory_mb` | Standard `-1` aktiviert automatische Berechnung: `min(16, max(1, floor(memory_budget_mb / 25)))` MiB. Expliziter Bereich: `1`–`1024` MiB. |
-| `pg_local_cache.max_clients_per_worker` | Standard `64`; Bereich auf `1`–`4096` erweitert. `max_clients` darf `workers × max_clients_per_worker` nicht überschreiten. Das Softlimit `RLIMIT_NOFILE` jedes Workers muss mindestens `min(max_clients, max_clients_per_worker) + 33` betragen; erhöhen Sie bei Bedarf das `nofile`-Limit des Prozesses/Containers. |
-| `pg_local_cache.max_deferred_misses` | Neue Einstellung. Standard `8`; Bereich `1`–`64` aufgeschobene, relationsgesperrte Anfragen je Worker. |
-
-In 3.1.0 wurden keine Einstellungen aus 3.0.0 entfernt oder umbenannt. Alle
-Einstellungen werden nach einem Neustart wirksam.
-
-`local_cache.stats()` ergänzt `fast_path_hits`, `fast_path_fallbacks` und vier
-`fast_path_fallback_key_form`, `fast_path_fallback_mapping_shape`, `fast_path_fallback_multi_key` und `fast_path_fallback_cache_state`; `cache_memory_capacity_bytes`,
-`cache_memory_used_bytes`, `cache_fragmentation_bytes`,
-`arena_admission_rejections_total`; `dirty_marker_capacity`,
-`dirty_marker_entries`, `dirty_marker_highwater`,
-`dirty_marker_fallbacks_total`, `dirty_marker_entries_effective`,
-`dirty_marker_memory_mb_effective`, `dirty_marker_memory_capacity_bytes`,
-`dirty_key_limit_fallbacks` sowie `lock_partitions`,
-`max_clients_per_worker` und `client_slots`. RESP `STAT` ergänzt Worker-lokale
-Felder `deferred_misses_total`, `deferred_misses_current`,
-`deferred_timeouts_total` und `deferred_rejections_total`.
-
-Upgrade-Reihenfolge:
-
-1. Installieren Sie das Paket oder die Bibliothek 3.1.0 für die laufende
-   PostgreSQL-Hauptversion.
-2. Prüfen Sie die obigen Einstellungen. Erhöhen Sie bei mehr Client-Slots das
-   Softlimit `nofile` des Prozesses/Containers gemäß der Formel.
-3. Starten Sie PostgreSQL neu, damit es die Bibliothek lädt und das neue
-   Shared-Memory-Layout anlegt.
-4. Verbinden Sie sich in jeder Datenbank mit installierter Erweiterung als
-   Datenbank-Superuser und führen Sie Folgendes aus:
+1. Installieren Sie das 3.1.0-Paket oder bauen Sie es aus dem Quellcode für Ihre PostgreSQL-Hauptversion.
+2. Prüfen Sie Ihre `postgresql.conf` gegen die unten aufgeführten 3.1.0-Einstellungen. Wenn Sie `max_clients` oder `max_clients_per_worker` erhöhen, prüfen Sie, dass das `RLIMIT_NOFILE` des PostgreSQL-Prozesses `min(max_clients, max_clients_per_worker) + 33` erfüllt.
+3. Starten Sie PostgreSQL neu, damit der Postmaster die neue Shared Library lädt.
+4. Verbinden Sie sich in jeder Datenbank, in der die Erweiterung installiert ist, als Superuser und vermerken Sie die Versionsänderung:
 
    ```sql
    ALTER EXTENSION pg_local_cache UPDATE;
    ```
 
-5. Prüfen Sie Bibliothek und Worker:
+5. Prüfen Sie, dass die laufende Shared Library und die Worker übereinstimmen:
 
    ```sql
    SELECT current_setting('pg_local_cache.binary_version');
    SELECT local_cache.health();
    ```
 
-   Die Bibliotheksversion muss `3.1.0` sein; health muss
-   `workers_running = workers_configured` anzeigen.
+   `binary_version` muss `3.1.0` liefern, und `health()` muss `workers_running = workers_configured` anzeigen.
+
+### Geänderte oder neue Einstellungen in 3.1.0 {#setting-changes}
+
+Keine Einstellung aus 3.0.0 wurde entfernt oder umbenannt. Alle folgenden Einstellungen wirken nach einem Neustart.
+
+| Einstellung | Standard | Verhalten in 3.1.0 |
+|---|---|---|
+| `pg_local_cache.cache_entries` | `262144` | Deskriptor-Limit (`128`–`16777216`), dimensioniert so, dass mindestens die Hälfte von `memory_budget_mb` für Arena-Seiten bleibt. Die tatsächliche Zeilenanzahl hängt von der Payload-Größe ab. |
+| `pg_local_cache.lock_partitions` | `64` | Zweierpotenz (`16`–`256`). Kleine Caches verkleinern die Partitionen Richtung 32 Deskriptoren pro Partition, mit einer Untergrenze von 16 Partitionen. |
+| `pg_local_cache.dirty_marker_entries` | `-1` (automatisch) | Automatische Formel: `min(16384, max(1024, floor(cache_entries / 4)))`; explizit `128`–`1048576`. |
+| `pg_local_cache.dirty_marker_memory_mb` | `-1` (automatisch) | Automatische Formel: `min(16, max(1, floor(memory_budget_mb / 25)))` MiB; explizit `1`–`1024` MiB. |
+| `pg_local_cache.max_clients_per_worker` | `64` | Bereich auf `1`–`4096` erweitert; `max_clients` darf `workers × max_clients_per_worker` nicht überschreiten. |
+| `pg_local_cache.max_deferred_misses` | `8` | Neu. Begrenzte Warteschlange pro Worker (`1`–`64`, Puffergrenze 512 KiB) für Fehltreffer, die auf `AccessShareLock` warten. |
+
+Neue Telemetriezähler in `local_cache.stats()`, `local_cache.metrics()` und RESP-`STAT` sind unter [Metriken und Health](TECHNICAL.md#health-and-monitoring) dokumentiert.
 
 ## Upgrade von 2.x {#upgrade-from-2x}
 
-Stellen Sie Anwendungen vor dem Upgrade von SQL `mget` auf RESP `MGET` um und
-verwenden Sie eine eigene Worker-Rolle mit dem erforderlichen
-Autorisierungsmodell. Wenn der 2.x-Listener eine Nicht-Loopback-Adresse nutzt,
-konfigurieren Sie vor dem Neustart natives RESP-TLS mit Zertifikat und Schlüssel.
-`pg_local_cache.tls_ca_file` erzwingt Clientzertifikate (mTLS). RESP-TLS ist
-unabhängig von PostgreSQL-`ssl_*`. Falls Klartext erforderlich ist, setzen Sie
-`pg_local_cache.allow_plaintext_network = on` ausdrücklich und nur in einem
-vertrauenswürdigen Netzwerk. Ohne TLS oder diese Freigabe starten Nicht-Loopback-
-RESP-Worker nicht.
+Version 3.0.0 hat `local_cache.mget(regclass, anyarray)` entfernt und die Rückgabespalten von `local_cache.metrics()` geändert. Bevor Sie einen 2.x-Cluster aktualisieren:
 
-Die SQL-Migration von 2.x auf 3.0 entfernte die SQL-Lese-API und ihre Zähler,
-wodurch sich der Ergebnistyp von `local_cache.metrics()` änderte. Eigene
-Berechtigungen bleiben erhalten. Ein abhängiges Benutzerobjekt kann die
-Migration blockieren; sie verwendet kein `CASCADE`. Ändern oder entfernen Sie
-solche Abhängigkeiten und wiederholen Sie das Upgrade. Diese SQL-Änderungen
-gehören zur früheren 3.0-Migration, nicht zur wirkungslosen SQL-Migration 3.1. Verwenden Sie danach die obigen Schritte zum Installieren, Neustarten, Aktualisieren der Extension und Prüfen. PostgreSQL wendet zuerst die frühere Migration von 2.x auf 3.0 und dann die wirkungslose Migration von 3.0.0 auf 3.1.0 an.
+1. Stellen Sie Leseaufrufe der Anwendung von SQL `local_cache.mget(...)` auf authentifiziertes [RESP2-`MGET`](resp.md) mit einer Worker-Rolle ohne Superuser-Rechte um.
+2. Konfigurieren Sie für Listener außerhalb von Loopback `pg_local_cache.tls = on` mit Zertifikaten (oder setzen Sie `pg_local_cache.allow_plaintext_network = on` ausdrücklich in einem vertrauenswürdigen privaten Netz). Ohne diese Einstellung binden Worker kein unverschlüsseltes Nicht-Loopback.
+3. Entfernen oder aktualisieren Sie eigene Views und Funktionen, die direkt von `local_cache.metrics()` abhängen (die Migration `2.x--3.0.0` verzichtet bewusst auf `CASCADE`).
+4. Installieren Sie 3.1.0, starten Sie PostgreSQL neu und führen Sie `ALTER EXTENSION pg_local_cache UPDATE;` aus. PostgreSQL verkettet `2.0.x -> 3.0.0 -> 3.1.0` automatisch.
 
 ## Rollback auf 2.0.4 {#rollback-to-204}
 
-Es gibt kein Downgrade-Skript. Installieren Sie für die Rückkehr zu 2.0.4 das
-entsprechende Paket erneut, starten Sie PostgreSQL neu, trennen Sie alle
-zugeordneten Tabellen, erstellen Sie die Erweiterung in jeder Datenbank neu und
-hängen Sie die Tabellen wieder an:
+Es gibt kein Downgrade-SQL-Skript. Um auf 2.0.4 zurückzukehren, sichern Sie die Tabellenliste aus `local_cache.mapping` und Ihre Grants, installieren Sie die 2.0.4-Binärdatei, starten Sie PostgreSQL neu, heben Sie die Anbindung jeder Tabelle auf und legen Sie die Erweiterung neu an:
 
 ```sql
 SELECT local_cache.detach_table('public.items'::regclass);
@@ -113,16 +71,8 @@ CREATE EXTENSION pg_local_cache VERSION '2.0.4';
 SELECT local_cache.attach_table('public.items'::regclass);
 ```
 
-Wiederholen Sie `detach_table` und `attach_table` für jede Tabelle. Sichern Sie
-vor dem Rollback die Tabellenliste und eigene Extension-Berechtigungen.
-Benutzerobjekte, die von Erweiterungsfunktionen abhängen, können das Entfernen
-verhindern; behandeln Sie solche Abhängigkeiten ausdrücklich.
+## Auflösung der Bibliothek {#library-lookup-path}
 
-## Bibliothekssuchpfad {#library-lookup-path}
+`pg_local_cache.control` legt `module_pathname = 'pg_local_cache'` ohne Pfad fest; aufgelöst wird über `dynamic_library_path` (Standard `$libdir`). Überschreibt Ihr Server `dynamic_library_path`, stellen Sie sicher, dass es das Verzeichnis mit `pg_local_cache.so` enthält.
 
-Die Control-Datei verwendet `pg_local_cache` als einfachen Namen in
-`module_pathname`. PostgreSQL löst ihn über `dynamic_library_path` auf (der
-Standard enthält `$libdir`). Wenn der Server die Einstellung überschreibt,
-nehmen Sie vor dem Neustart das Installationsverzeichnis der Bibliothek auf.
-
-Dokumentation für 2.x: https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs
+Archivierte 2.x-Dokumentation: [v2.0.4/docs](https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs).

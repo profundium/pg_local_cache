@@ -1,54 +1,58 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: zh
 translation_key: blog-measure-postgresql-row-cache
-title: PostgreSQL 行缓存何时有效：测量完整读取路径
-description: 使用预备 SQL 和 RESP MGET 设计公平的 PostgreSQL 行缓存比较，分别考察热读取、未命中、批次大小、写入和客户端成本。
+title: "如何不带偏见地测量 PostgreSQL 行缓存"
+description: "先对齐结果契约，每次只改变一个维度，并使用 bench/ 与 benchmark_report.py 复现 pg_local_cache 3.1.0 基准测试。"
 permalink: /zh/blog/measure-postgresql-row-cache/
-date: '2026-09-22'
-last_modified_at: "2026-10-04"
+date: "2026-09-22"
+last_modified_at: "2026-12-06"
 topic: performance
 ---
 
-# PostgreSQL 行缓存何时有效 {#when-a-postgresql-row-cache-helps}
+# 如何不带偏见地测量 PostgreSQL 行缓存 {#when-a-postgresql-row-cache-helps}
 
-即使所有数据库页都从内存读取，数据库仍可能花时间执行查询、检查可见性和构造结果。行缓存试图避免其中一部分重复工作，但也引入键处理、缓存检查和序列化成本。真正有用的问题是：对你的工作负载而言，完整应用请求的成本是否下降。
+即使 PostgreSQL 从 `shared_buffers` 中提供每个页面，预处理的主键 `SELECT` 仍然需要 pin 缓冲页、检查 MVCC 可见性、投影列并序列化行。`pg_local_cache` 将符合条件的整行读取转移到经过认证的 RESP2 `MGET` worker，该 worker 读取预分配的共享内存，同时增加了键规范化、分区 `LWLock` 探测和 CRC32C 校验。
 
-> **2026-10-04 版本说明：** 2.x 的 SQL API `local_cache.mget(regclass, anyarray)` 已在 3.0.0 中移除；读取行请使用 RESP `MGET`。
+这种权衡是否划算，取决于你实际的请求契约。
 
-`pg_local_cache` 提供显式 RESP `MGET` 端点，用于读取完整行。普通 `SELECT` 查询仍沿用 PostgreSQL 原有执行路径。因此，预热的 `shared_buffers` 缓存与预热的行缓存属于不同的实验条件。
+## 先匹配精确的结果契约 {#result-contract}
 
-## 先写清结果约定 {#result-contract}
+在比较数字之前：
 
-比较相同的键、列和输出形状。如果应用只需要两列，将这样的 SQL 投影与序列化整行比较，测量的就不是同一工作。如果调用者要求保留重复项、输入顺序，并为每个缺失键返回空结果，应在所有客户端中都计入位置对齐工作。
+1. **匹配列与序列化方式**：将 2 列的 SQL 投影与完整行 JSON 负载进行比较，衡量的是不同的负载，而非同一条读取路径。
+2. **匹配批量顺序与缺失键**：如果调用者期望每个输入键对应一个输出元素（保留重复项以及 `NULL`/`nil` 空缺），请在 SQL 基线中加入 `WITH ORDINALITY`，或在客户端重新对齐。参见 `examples/node-postgres/queries.mjs`，了解 Node 测试工具如何对两条路径进行相同的对齐。
 
-[保留的 Node.js 示例源码](https://github.com/profundium/pg_local_cache/blob/master/examples/node-postgres/queries.mjs)包含预备语句 `ANY` 基线，以及用于恢复输入位置的辅助函数。[有序 `WITH ORDINALITY` 示例](ordered-batch-reads.md#explicit-positions)展示了如何在 SQL 中保留位置。两种方法都不需要扩展。
+## 每次只改变一个维度 {#workload-dimensions}
 
-## 每次只改变一个负载维度 {#workload-dimensions}
-
-| 实验 | 保持不变的条件 | 能观察到什么 |
+| 实验 | 保持固定 | 隔离的内容 |
 |---|---|---|
-| 热数据重复读取 | 键、结果形状、连接数 | 已填充条目的复用收益 |
-| 冷键或缺失键 | 请求分布与批次大小 | 源表读取及不存在结果的成本 |
-| 更大的批次 | 请求总键数与载荷形状 | 往返减少与逐键工作的权衡 |
-| 并发写入 | 读写比例与事务边界 | 失效、重新填充及可见性成本 |
-| 更宽的行 | 键分布与客户端位置 | 序列化、传输及行大小导致的绕过 |
+| 预热后的重复命中 | 键集合、负载大小、客户端数 | 纯命中路径与预处理 SQL 执行的对比 |
+| 冷键或不存在的键 | Zipf/Uniform 分布、批量大小 | SPI 未命中路径与负缓存条目的复用 |
+| 批量宽度（`1`、`16`、`64`） | 请求的总键数、负载字节数 | 往返次数减少与 66,560 B 应答上限的对比 |
+| 并发写入者 | 读取并发数、`synchronous_commit` | 触发器开销、标记屏障与过期读取率 |
+| 宽行（`> 16 KiB`） | 键分布、连接数 | slab arena 绕过阈值（`PGLC_ARENA_MAX_BLOCK`） |
 
-不符合条件的读取使用源表是正常行为。应比较每次实验前后的计数器增量；仅凭低命中率无法判断安装损坏。将 SQL 与 RESP 计数器分开观察。[技术参考](../docs/TECHNICAL.md#health-and-monitoring)说明了 `local_cache.stats()` 和 `local_cache.health()`。
+请将 `local_cache.stats()` 的增量与吞吐量一并检查：`fast_path_fallback_mapping_shape` 或 `arena_admission_rejections_total` 数值偏高，说明问题出在 schema 或预算不匹配，而非网络瓶颈。
 
-## 使用统一脚本，再检查证据 {#shared-runner}
+## 复现并报告原始运行结果 {#shared-runner}
 
-完成[快速开始](../docs/QUICKSTART.md)后，运行仓库中的比较脚本：
+对于与 Valkey 和预处理 SQL 的多核及固定核心比较，请运行 `bench/` 中的 3.1.0 Python 套件：
 
 ```bash
-./examples/benchmark.sh all > comparison.json
+PGLC_SERVER_CPUS=0-1 REPEATS=5 BATCHES=1 CLIENTS=256 KEY_SPACES=0,100000 \
+  python3 bench/run_bench.py pinned.jsonl
+```
+
+对于本地 Docker Compose 环境的快速单机检查，请运行 Node 测试工具，并格式化其通过 schema 校验的 JSON 输出：
+
+```bash
+node examples/node-postgres/benchmark.mjs > comparison.json
 python3 scripts/benchmark_report.py comparison.json
 ```
 
-[基准测试指南](../docs/BENCHMARKS.md)列出前置条件、负载控制项和指标。保留原始 JSON。记录扩展与测试程序版本、PostgreSQL 版本、机器、连接数和客户端位置。除了吞吐量，也比较重复运行结果、延迟分布和服务器资源消耗。短时正确性冒烟测试不能作为可发布的速度测量结果。
-
-## 从应用边界作出决定 {#application-boundary}
-
-预备 SQL 与 RESP `MGET` 使用不同的读取路径和结果处理方式。一种方式有收益并不能证明另一种也有收益。应使用应用的实际请求模式分别测量；单个结果无法预测所有工作负载的性能。
-
-如果需要连接查询、列投影、锁定、不支持的表结构，或缓存没有可测收益，请保留普通 SQL。对于按主键反复读取整行的场景，请使用应用实际执行的同等客户端工作测试 RESP `MGET`。继续阅读[缓存选择指南](../docs/postgresql-caching.md)和[失效实验](../docs/cache-invalidation.md)。
+发布结果时，请同时记录扩展构建 ID、PostgreSQL 版本、CPU 绑定、`p99` 尾延迟和服务端 CPU，并公开原始 JSONL/JSON 运行数据，而不是只发布一次经过挑选的重复运行结果。完整的测试平台报告参见[基准测试（3.1.0）](/zh/docs/BENCHMARKS)。

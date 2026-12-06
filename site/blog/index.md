@@ -1,18 +1,18 @@
 ---
-layout: blog
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: en
 translation_key: blog
-title: "PostgreSQL caching blog | pg_local_cache"
-description: Practical articles on PostgreSQL row caching, cache invalidation, batch primary-key reads and reproducible performance tests, with examples and technical guides.
-permalink: /blog/
-last_modified_at: "2026-09-22"
+title: "Engineering notes | pg_local_cache"
+description: Deep dives into cache-aside late-fill races, ordered batch primary-key lookups, and reproducible PostgreSQL row-cache benchmarking.
+last_modified_at: "2026-12-06"
 ---
 
-# PostgreSQL caching, in practice
+# Engineering notes {#engineering-notes}
 
-Start with the work a request repeats. These articles connect PostgreSQL's read
-path to application decisions: what to measure, how stale data gets published,
-and what a batch response must preserve.
+Notes on cache correctness, batch response semantics, and how to measure a PostgreSQL read path without fooling yourself.
 
-New to the extension? Run the [local demo](../docs/QUICKSTART.md), then use the
-[caching decision guide](../docs/postgresql-caching.md) to choose a read path.
+<BlogIndex />

@@ -1,78 +1,54 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: en
 translation_key: blog-cache-aside-late-fill
-title: "PostgreSQL cache invalidation: the late-fill race"
-description: Walk through a cache-aside race where an old read refills a deleted key after commit. Understand publication fencing, snapshots, rollback and request-local caches.
-permalink: /blog/cache-aside-late-fill/
+title: "The late-fill race in PostgreSQL cache-aside"
+description: Why deleting a cache key after an UPDATE still leaves room for stale values, and how pre-commit publication fences close the window in pg_local_cache 3.1.0.
 date: "2026-09-22"
-last_modified_at: "2026-10-04"
+last_modified_at: "2026-12-06"
 topic: correctness
 ---
 
-> **2026-10-04 release note:** SQL `mget` was removed in 3.0.0; RESP `MGET` replaces it.
+# The late-fill race in PostgreSQL cache-aside {#cache-invalidation-and-the-late-fill-race}
 
-# Cache invalidation and the late-fill race {#cache-invalidation-and-the-late-fill-race}
+"Delete the cache key after committing the database update" fails under concurrency for one simple reason: `DEL` removes keys already in the cache, not in-flight database reads that have not written to the cache yet.
 
-“Delete the cache key after the database update” leaves one timing problem:
-another request may already be loading the old value. Deletion removes the
-entry that exists now; it does not cancel a result that is still in flight.
+## Trace the race step by step {#two-requests}
 
-## Follow the two requests {#two-requests}
-
-Assume PostgreSQL holds revision 0 and an application uses cache-aside reads.
-This sequence can happen even when the writer invalidates after commit:
+Suppose `items.id = 42` sits at `revision = 0`, and Reader A misses the external cache:
 
 | Step | Reader A | Writer B |
 |---|---|---|
-| 1 | Misses the cache and reads revision 0 | |
-| 2 | Pauses before storing the result | Updates the row to revision 1 |
-| 3 | | Commits and deletes the cache key |
-| 4 | Publishes its previously read revision 0 | |
-| 5 | A later request reads the stale cached value | |
+| 1 | Misses cache, reads `revision = 0` from PostgreSQL | — |
+| 2 | Pauses before writing to cache | Updates row `42` to `revision = 1` |
+| 3 | — | Commits transaction and runs `DEL` |
+| 4 | Wakes up and writes stale `revision = 0` to cache | — |
+| 5 | Every later reader sees stale `revision = 0` | — |
 
-A TTL can limit how long that value remains eligible. It does not make step 4
-correct. Moving deletion before commit creates a different interval in which
-a reader can repopulate from the old committed database state. See the
-[PostgreSQL and Redis guide](../docs/postgresql-redis-cache.md) for the boundary
-between application cache-aside and database-local row caching.
+Adding a TTL caps how long step 5 lasts; it does not prevent step 4. Moving `DEL` before `COMMIT` merely flips the window so a concurrent reader reloads `revision = 0` from the still-uncommitted snapshot.
 
-## Validate publication as well as lookup {#publication}
+## Why publication must check a fence {#publication}
 
-A cache fill needs evidence that its result is still eligible when it is
-published. In `pg_local_cache` 2.0, writes fence affected keys or relations;
-fills carry generation information, and positive cached entries carry tuple
-visibility information. A changed generation can reject an old fill. A read
-that cannot safely use an entry falls back to PostgreSQL.
+In `pg_local_cache` 3.1.0, attached tables carry extension-owned triggers that collect dirty primary keys inside the writer transaction and register pre-commit fences via `RegisterXactCallback`:
 
-These checks are part of a specific PostgreSQL read path. They do not turn the
-RESP endpoint into a general-purpose Redis server, and they do not
-invalidate values that an application has already copied elsewhere.
+1. When Writer B enters pre-commit, cached entries for dirty keys are marked invalid, and missing-entry keys receive a **dirty-key marker** in partition memory.
+2. When Reader A finishes its SPI query and tries to publish `revision = 0`, the worker compares its captured read generation against the partition's current fence generation and checks for an active dirty marker.
+3. Because Writer B published its fence first, Reader A drops its cache write (still returning the snapshot row it read) rather than poisoning shared memory.
 
-## Test both rollback and commit {#test-transactions}
+See [Commit-fenced cache invalidation](../docs/cache-invalidation.md) for how marker overflow widens cleanly to relation-level and global fences.
 
-Use the [two-session test](../docs/cache-invalidation.md#test-with-two-sessions)
-on a disposable database. Warm the row in one session. In another, update the
-row while keeping the transaction open. Check three observations:
+## Check both `COMMIT` and `ROLLBACK` {#test-transactions}
 
-1. The writer can read its own change through the source-table path.
-2. The other session still sees the committed value while the write is open.
-3. After rollback, the original value remains; after commit, a new statement
-   under `READ COMMITTED` sees the new revision.
+You can reproduce both cases in two terminals against the [local quickstart](../docs/QUICKSTART.md):
 
-The third condition refers to a new statement. A statement that started earlier
-does not have to adopt a newer snapshot midway through execution. The
-[transaction contract](../docs/TECHNICAL.md#transaction-consistency) also
-describes the modes that bypass the cache. Use ordinary SQL for row locking.
+1. Warm key `42` via `MGET`, then start `BEGIN; UPDATE public.items SET revision = revision + 1 WHERE id = 42;` in `psql`.
+2. While the write stays uncommitted, RESP readers continue to see the prior committed revision (`READ COMMITTED`), while the writer's own SQL session sees its uncommitted change.
+3. Run `ROLLBACK;` — the pre-commit callback discards local dirty keys so the warm entry stays valid. Run `COMMIT;` instead — the pre-commit fence invalidates key `42`, and the next `MGET` refills the new revision.
 
-## Check the next cache in the application {#application-cache}
+## Watch the next cache up the stack {#application-cache}
 
-A request-local DataLoader can still hold a value it loaded before a mutation.
-Database invalidation cannot remove that JavaScript object. Clear or replace
-the affected loader entry after a mutation according to the application's
-authorization and result contract. Keep loaders scoped to requests.
-
-The [batching guide](../docs/batch-primary-key-lookups.md#graphql-dataloader-and-n1-reads)
-separates request memoization from the shared row cache. When diagnosing a
-stale response, trace every storage point from the database snapshot to the
-response object. Correctness at one boundary does not clear the others.
+Database-side invalidation cannot clear a request-local `DataLoader` or in-process `Map` inside your Node.js or Go service. Keep request memoization strictly scoped to a single request or clear affected loader keys explicitly after any mutation.

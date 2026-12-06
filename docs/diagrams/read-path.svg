@@ -1,29 +1,121 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 600" role="img" aria-labelledby="title desc">
-<title id="title">RESP MGET read path</title>
-<desc id="desc">MGET cache hits return directly. A miss reads a row in a short source transaction and fills the cache only when its fence remains current. With the kill switch off, reads go directly to PostgreSQL.</desc>
-<style>
-:root{color-scheme:light dark;--bg:#f8fafc;--panel:#fff;--ink:#17212b;--muted:#526170;--line:#526b80;--blue:#dceefe;--green:#e2f4e8;--amber:#fff0cf;--stroke:#52738e}
-*{font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.bg{fill:var(--bg)}.box{fill:var(--panel);stroke:var(--stroke);stroke-width:2.5;rx:16}.app{fill:var(--blue)}.cache{fill:var(--green)}.bypass{fill:var(--amber)}
-.head{fill:var(--ink);font-size:25px;font-weight:700;text-anchor:middle}.body{fill:var(--muted);font-size:19px;text-anchor:middle}.label{fill:var(--ink);font-size:17px;font-weight:600;text-anchor:middle}
-.arrow{fill:none;stroke:var(--line);stroke-width:3;marker-end:url(#arrow)}
-@media(prefers-color-scheme:dark){:root{--bg:#101820;--panel:#17232d;--ink:#eef4f8;--muted:#c0ccd5;--line:#90a9bc;--blue:#18384e;--green:#1c4034;--amber:#4a3820;--stroke:#7899b1}}
-</style>
-<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--line)"/></marker></defs>
-<rect class="bg" width="1220" height="600"/>
-<text class="head" x="600" y="52">RESP MGET paths</text>
-<rect class="box app" x="35" y="105" width="160" height="78"/><text class="head" x="115" y="153">MGET</text>
-<rect class="box" x="260" y="105" width="210" height="78"/><text class="head" x="365" y="153">Cache lookup</text><path class="arrow" d="M195 144H252"/>
-<rect class="box cache" x="535" y="80" width="205" height="86"/><text class="head" x="637" y="132">Cache hit</text>
-<rect class="box app" x="838" y="80" width="205" height="86"/><text class="head" x="940" y="132">RESP reply</text>
-<path class="arrow" d="M470 125C495 125 505 123 527 123"/><text class="label" x="498" y="105">hit</text><path class="arrow" d="M740 123H830"/>
-<rect class="box" x="535" y="225" width="205" height="90"/><text class="head" x="637" y="264">Short source</text><text class="body" x="637" y="292">transaction</text>
-<rect class="box cache" x="780" y="225" width="180" height="90"/><text class="head" x="870" y="264">Fenced fill</text><text class="body" x="870" y="292">if current</text>
-<rect class="box app" x="1030" y="225" width="150" height="90"/><text class="head" x="1105" y="264">RESP reply</text><text class="body" x="1105" y="292">JSON / nil</text>
-<path class="arrow" d="M405 183C405 260 470 270 527 270"/><text class="label" x="452" y="221">miss</text><path class="arrow" d="M740 270H772"/><path class="arrow" d="M960 270H1022"/>
-<rect class="box bypass" x="260" y="410" width="210" height="92"/><text class="head" x="365" y="450">Kill switch off</text><text class="body" x="365" y="480">cache bypass</text>
-<rect class="box" x="535" y="410" width="205" height="92"/><text class="head" x="637" y="450">Source read</text><text class="body" x="637" y="480">short transaction</text>
-<rect class="box app" x="838" y="410" width="205" height="92"/><text class="head" x="940" y="450">RESP reply</text><text class="body" x="940" y="480">JSON / nil</text>
-<path class="arrow" d="M115 183V370Q115 390 140 390H260V410"/><path class="arrow" d="M470 456H527"/><path class="arrow" d="M740 456H830"/>
-<text class="body" x="600" y="570">Key, deadline, and response bounds can return errors.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-labelledby="rp-light-title rp-light-desc">
+  <title id="rp-light-title">pg_local_cache RESP2 MGET read path</title>
+  <desc id="rp-light-desc">MGET hashes keys into 64 LWLock partitions. Cache hits and cached negative hits return without allocation on single-key fast path. Cache misses acquire a single-flight lease and query PostgreSQL via short SPI transactions, deferring locked misses cleanly.</desc>
+  <defs>
+    <pattern id="rp-light-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#D4CEC4" fill-opacity="0.45"/>
+    </pattern>
+    <filter id="rp-light-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.05"/>
+    </filter>
+    <marker id="rp-light-arr-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#7E776D" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="rp-light-arr-hit" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#157F5C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="rp-light-arr-fence" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#D94826" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="rp-light-arr-ochre" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#B86209" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .rp-light-sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .rp-light-mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="1200" height="580" rx="20" fill="#F8F6F2"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="578.5" rx="19.5" fill="url(#rp-light-dots)" stroke="#E0DAD0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(36, 28)">
+    <rect x="0" y="2" width="18" height="4" rx="1.5" fill="#141311"/>
+    <rect x="21" y="2" width="7" height="4" rx="1.5" fill="#D94826"/>
+    <rect x="0" y="9" width="28" height="4" rx="1.5" fill="#141311" fill-opacity="0.55"/>
+    <rect x="0" y="16" width="19" height="4" rx="1.5" fill="#141311" fill-opacity="0.28"/>
+    <rect x="22" y="16" width="6" height="4" rx="1.5" fill="none" stroke="#D94826" stroke-width="1.3"/>
+    <text x="42" y="11" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.08em" class="rp-light-mono">READ PATH · MGET EXECUTION</text>
+    <text x="42" y="33" fill="#141311" font-size="20" font-weight="700" letter-spacing="-0.02em" class="rp-light-sans">Fast-path hits, single-flight misses, and locked-miss deferral</text>
+  </g>
+  <g transform="translate(993.2, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#B86209" stroke-width="2.2" stroke-dasharray="4 3" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="rp-light-sans">Contention / bypass</text>
+  </g>
+  <g transform="translate(849.6, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#7E776D" stroke-width="2.2" stroke-dasharray="4 3" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="rp-light-sans">SPI miss fill</text>
+  </g>
+  <g transform="translate(727.6, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#157F5C" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="rp-light-sans">Direct hit</text>
+  </g>
+  <line x1="36" y1="84" x2="1164" y2="84" stroke="#E0DAD0" stroke-width="1"/>
+
+  <g filter="url(#rp-light-shadow)">
+    <rect x="44" y="196" width="186" height="128" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="64" y="230" fill="#141311" font-size="17" font-weight="700" class="rp-light-sans">MGET Frame</text>
+    <text x="64" y="255" fill="#645E56" font-size="13" class="rp-light-sans">Auth + role check</text>
+    <text x="64" y="276" fill="#645E56" font-size="13" class="rp-light-sans">Preserves key order</text>
+    <rect x="60" y="290" width="154" height="24" rx="6" fill="#F2EEE7"/>
+    <text x="137" y="306" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" class="rp-light-mono">1-key no-alloc path</text>
+  </g>
+  <g filter="url(#rp-light-shadow)">
+    <rect x="274" y="186" width="236" height="148" rx="16" fill="#161514" stroke="#2E2B27" stroke-width="1.6"/>
+    <rect x="294" y="186" width="196" height="3.5" rx="1.75" fill="#157F5C"/>
+    <text x="294" y="222" fill="#F8F6F2" font-size="17" font-weight="700" class="rp-light-sans">Shard Lookup</text>
+    <text x="294" y="247" fill="#B8B1A6" font-size="13" class="rp-light-sans">Partition 0..63 LWLock</text>
+    <text x="294" y="268" fill="#B8B1A6" font-size="13" class="rp-light-sans">Open-addressed (&lt;= 64)</text>
+    <rect x="290" y="286" width="204" height="32" rx="8" fill="#35312C"/>
+    <text x="392" y="306" text-anchor="middle" fill="#F8F6F2" font-size="11.5" font-weight="600" class="rp-light-mono">Verify CRC32C &amp; TupleDesc</text>
+  </g>
+  <path d="M230 260 H266" fill="none" stroke="#7E776D" stroke-width="2.2" marker-end="url(#rp-light-arr-ink)"/>
+  <path d="M510 224 C548 224, 548 144, 588 144" fill="none" stroke="#157F5C" stroke-width="2.6" marker-end="url(#rp-light-arr-hit)"/>
+  <rect x="514" y="162" width="64" height="22" rx="11.0" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.25"/>
+  <text x="546.0" y="177.0" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="rp-light-mono">HIT</text>
+
+  <g filter="url(#rp-light-shadow)">
+    <rect x="594" y="102" width="320" height="90" rx="14" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.6"/>
+    <text x="614" y="135" fill="#157F5C" font-size="16" font-weight="700" class="rp-light-sans">Shared-Memory Hit</text>
+    <text x="614" y="158" fill="#141311" font-size="13" class="rp-light-sans">Copies row JSON straight to socket buffer</text>
+    <text x="614" y="177" fill="#645E56" font-size="11.5" class="rp-light-mono">Negative hits reply $-1 immediately</text>
+  </g>
+  <path d="M510 260 H588" fill="none" stroke="#7E776D" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#rp-light-arr-ink)"/>
+  <rect x="517" y="249" width="62" height="22" rx="11.0" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.25" stroke-dasharray="3 2"/>
+  <text x="548.0" y="264.0" text-anchor="middle" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="rp-light-mono">MISS</text>
+
+  <g filter="url(#rp-light-shadow)">
+    <rect x="594" y="212" width="320" height="104" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="614" y="244" fill="#141311" font-size="16" font-weight="700" class="rp-light-sans">Fenced SPI Fill</text>
+    <text x="614" y="266" fill="#645E56" font-size="13" class="rp-light-sans">Single-flight lease dedupes misses</text>
+    <text x="614" y="286" fill="#645E56" font-size="13" class="rp-light-sans">Short tx checks AccessShareLock</text>
+    <text x="614" y="304" fill="#157F5C" font-size="11.5" font-weight="600" class="rp-light-mono">Fills slab if gen unchanged (&lt;= 16 KiB)</text>
+  </g>
+  <path d="M754 316 V346" fill="none" stroke="#B86209" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#rp-light-arr-ochre)"/>
+  <g filter="url(#rp-light-shadow)">
+    <rect x="594" y="352" width="320" height="78" rx="12" fill="#FDF1E2" stroke="#B86209" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <text x="614" y="381" fill="#B86209" font-size="15" font-weight="700" class="rp-light-sans">Lock Busy -&gt; Deferred Queue</text>
+    <text x="614" y="403" fill="#141311" font-size="12.5" class="rp-light-sans">Parks blocked client (max_deferred_misses);</text>
+    <text x="614" y="420" fill="#141311" font-size="12.5" class="rp-light-sans">worker keeps serving all other clients</text>
+  </g>
+  <g filter="url(#rp-light-shadow)">
+    <rect x="966" y="138" width="190" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="986" y="174" fill="#141311" font-size="17" font-weight="700" class="rp-light-sans">RESP2 Array</text>
+    <text x="986" y="199" fill="#645E56" font-size="13" class="rp-light-sans">Ordered bulk strings</text>
+    <text x="986" y="220" fill="#645E56" font-size="13" class="rp-light-sans">or $-1 nil per key</text>
+    <rect x="982" y="238" width="158" height="32" rx="7" fill="#F2EEE7"/>
+    <text x="1061" y="258" text-anchor="middle" fill="#141311" font-size="11.5" font-weight="600" class="rp-light-mono">&lt;= 65,536 B / value</text>
+  </g>
+  <path d="M914 147 H942 V192 H958" fill="none" stroke="#157F5C" stroke-width="2.4" marker-end="url(#rp-light-arr-hit)"/>
+  <path d="M914 264 H942 V236 H958" fill="none" stroke="#7E776D" stroke-width="2.2" marker-end="url(#rp-light-arr-ink)"/>
+  <path d="M914 391 H1061 V294" fill="none" stroke="#B86209" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#rp-light-arr-ochre)"/>
+  <g>
+    <rect x="44" y="466" width="1112" height="74" rx="12" fill="#F2EEE7" stroke="#B86209" stroke-width="1.35" stroke-dasharray="6 4"/>
+    <text x="68" y="497" fill="#B86209" font-size="14.5" font-weight="700" class="rp-light-mono">pg_local_cache.enabled = off (live reload kill switch)</text>
+    <text x="68" y="520" fill="#141311" font-size="13.5" class="rp-light-sans">Reads bypass shared memory and run straight through short SPI transactions to PostgreSQL; SQL write triggers still invalidate existing slots cleanly.</text>
+  </g>
+  <path d="M137 324 V458" fill="none" stroke="#B86209" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#rp-light-arr-ochre)"/>
+  <rect x="72" y="386" width="130" height="22" rx="11.0" fill="#FDF1E2" stroke="#B86209" stroke-width="1.25" stroke-dasharray="3 2"/>
+  <text x="137.0" y="401.0" text-anchor="middle" fill="#B86209" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="rp-light-mono">ENABLED = OFF</text>
+
 </svg>

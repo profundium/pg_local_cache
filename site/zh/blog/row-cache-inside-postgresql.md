@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: zh
 translation_key: blog-row-cache-inside-postgresql
 title: "无竞态的 cache-aside：PostgreSQL 内部行缓存实测"
 description: pg_local_cache 3.1.0 将热点行保存在 PostgreSQL 共享内存中并通过 RESP 提供读取。对比 Valkey 与预编译 SQL，不返回过期行。
-permalink: /zh/blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance

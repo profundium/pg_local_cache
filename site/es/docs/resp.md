@@ -2,25 +2,25 @@
 layout: doc
 lang: es
 translation_key: resp
-title: Clientes RESP
-description: Conecte clientes compatibles con Redis a pg_local_cache mediante RESP2, MGET, autenticación por token y TLS nativo.
-section: RESP
+title: Clientes RESP2 y búsquedas por lotes
+seo_title: "Clientes RESP2 y MGET por lotes | pg_local_cache"
+description: Conecta redis-cli, Go, Node.js y Python mediante RESP2 MGET, autenticación por token, mTLS y lotes ordenados sin consultas N+1.
+section: Protocolo y rendimiento
 permalink: /es/docs/resp.html
 redirect_from:
   - /es/docs/go.html
   - /es/docs/node-postgres.html
-last_modified_at: "2026-10-04"
+  - /es/docs/batch-primary-key-lookups.html
+last_modified_at: "2026-12-06"
 ---
 
-# Clientes RESP {#resp-clients}
+# Clientes RESP2 y búsquedas por lotes {#resp-clients}
 
-Conecte clientes compatibles con Redis para leer filas completas de PostgreSQL por clave primaria. Esta página trata la codificación de claves, la autenticación, el comportamiento de las respuestas, los errores y TLS.
+Conecta cualquier cliente RESP2 estándar (`redis-cli`, `go-redis`, `node-redis`, `redis-py`) para leer filas completas de PostgreSQL por clave primaria.
 
-<a id="connect-over-resp"></a>
+## Contrato de claves y de respuestas por lotes {#key-and-response-contract}
 
-## Contrato de claves y respuestas {#key-and-response-contract}
-
-Las claves RESP identifican una tabla adjunta y un objeto de clave primaria:
+Las claves identifican una tabla asociada y sus columnas de clave primaria como objeto JSON:
 
 ```text
 CRUD:<db>.<schema>.<table>:<json pk>
@@ -28,66 +28,41 @@ CRUD:app.public.items:{"id":42}
 CRUD:app.public.orders:{"tenant_id":7,"id":42}
 ```
 
-`MGET key [key ...]` devuelve un array RESP2 en el orden de la solicitud. Los duplicados conservan su posición. Las filas existentes son cadenas bulk JSON; las filas inexistentes son elementos nil.
+### Lotes ordenados (`MGET`) sin consultas N+1 {#graphql-dataloader-and-n1-reads}
 
-| Límite | Comportamiento |
-|---|---|
-| Hasta 1.024 claves por comando | Dentro del límite de bytes, un comando con 1.025 claves devuelve `ERR MGET accepts at most 1024 keys`; con 1.026 o más, el parser devuelve `ERR invalid argument count`. |
-| 65.536 bytes por solicitud codificada | Si el búfer de entrada se llena antes de analizar una solicitud completa, el servidor cierra la conexión. |
-| 65.536 bytes por fila JSON | No se puede devolver por RESP una fila mayor. |
-| 66.560 bytes por respuesta MGET codificada | Las respuestas agregadas mayores devuelven `ERR response exceeds limit`. |
+`MGET key [key ...]` devuelve un array RESP2 con una posición por cada clave de entrada **en el orden exacto de la solicitud**:
+- Las claves de entrada duplicadas conservan sus posiciones separadas en el array de respuesta.
+- Las filas ausentes devuelven nil de RESP (`nil` / `null` / `None`), sin desplazar los índices posteriores.
+- A diferencia de `SELECT ... WHERE id = ANY($1)` (que elimina duplicados y reordena los resultados salvo que se una con `WITH ORDINALITY`), `MGET` cumple sin más los contratos de DataLoader de GraphQL y de hidratación por lotes.
 
-El tamaño del lote está limitado por el número de claves y por los bytes de solicitud y respuesta. Mantenga cada solicitud codificada dentro de 65.536 bytes; divida los lotes si las claves o filas grandes se acercan a cualquiera de esos límites.
+| Límite | Valor | Comportamiento al superarlo |
+|---|---|---|
+| Claves por `MGET` | `1.024` | `1.025` claves devuelven `ERR MGET accepts at most 1024 keys`; `1.026` o más devuelven `ERR invalid argument count`. |
+| Solicitud codificada | `65.536` bytes | El servidor cierra la conexión si la solicitud supera el búfer de entrada. |
+| Fila JSON individual | `65.536` bytes | Las filas mayores no se pueden servir por RESP; las filas de `16 KiB`–`65.536 B` omiten la arena slab y se transmiten desde PostgreSQL. |
+| Respuesta agregada de `MGET` | `66.560` bytes | Devuelve `ERR response exceeds limit` en lugar de un array parcial. Divide los lotes de filas grandes en grupos de menos de 1.024 claves. |
 
-## AUTH {#auth}
+## Autenticación y TLS {#auth}
 
-Envíe `AUTH <token>` antes de otros comandos. Los clientes también pueden enviar `AUTH <username> <token>`; el nombre de usuario debe coincidir con `pg_local_cache.role`. El token se comparte entre todos los clientes RESP y no asigna privilegios de PostgreSQL por cliente. Guárdelo en `pg_local_cache.auth_token_file` con modo `0400` o `0600`; reserve `auth_token` en línea para desarrollo. Los listeners fuera de loopback requieren un token de al menos 32 bytes.
+Envía `AUTH <token>` (o `AUTH <role> <token>`, con el rol de `pg_local_cache.role`) antes de cualquier comando de datos; cinco fallos consecutivos cierran la conexión.
 
-## TLS {#tls}
+- Guarda los tokens de producción en `pg_local_cache.auth_token_file` (`0400` o `0600`).
+- Los listeners fuera de loopback requieren TLS nativo de RESP (`pg_local_cache.tls = on`) o `allow_plaintext_network = on` explícito con un token de al menos 32 bytes. Define `pg_local_cache.tls_ca_file` para exigir certificados de cliente (mTLS).
 
-TLS nativo de RESP utiliza los ajustes `pg_local_cache.tls_*` y es independiente del TLS SQL de PostgreSQL. Requiere una compilación de PostgreSQL con OpenSSL, un certificado de servidor y una clave privada. Si configura `tls_ca_file`, también se exigen y verifican certificados de cliente (mTLS). Omita las opciones de certificado de cliente para TLS con autenticación solo del servidor. La versión mínima predeterminada es TLS 1.2.
+## Ejemplos de cliente {#connect-over-resp}
 
-El listener se vincula a loopback de forma predeterminada. Con TLS desactivado, un listener de texto claro fuera de loopback requiere `pg_local_cache.allow_plaintext_network=on`. Consulte la [referencia técnica](TECHNICAL.md#optional-resp2-endpoint) para ver los ajustes del listener y de seguridad.
-
-## redis-cli {#redis-cli}
-
-Defina `PGLC_RESP_TOKEN` con el token configurado. El inicio rápido local también incluye un token de demostración.
+### `redis-cli` {#redis-cli}
 
 ```sh
 export REDISCLI_AUTH="$PGLC_RESP_TOKEN"
 redis-cli -2 -h 127.0.0.1 -p 56379 MGET 'CRUD:pglc_demo.public.items:{"id":42}'
-redis-cli -2 --tls --cacert ./ca.crt --cert ./client.crt --key ./client.key -h cache.example -p 6380 MGET 'CRUD:app.public.items:{"id":42}'
+redis-cli -2 --tls --cacert ./ca.crt --cert ./client.crt --key ./client.key \
+  -h cache.example -p 6380 MGET 'CRUD:app.public.items:{"id":42}'
 ```
 
-## Go {#go}
+### Go (`github.com/redis/go-redis/v9`) {#go}
 
-Instale `github.com/redis/go-redis/v9`. Defina `PGLC_RESP_TOKEN`; la variante TLS usa archivos de CA y de certificado de cliente.
-
-```go
-package main
-
-import (
-	"context"
-	"fmt"
-	"os"
-
-	"github.com/redis/go-redis/v9"
-)
-
-func main() {
-	client := redis.NewClient(&redis.Options{
-		Addr: "127.0.0.1:56379", Password: os.Getenv("PGLC_RESP_TOKEN"), Protocol: 2,
-	})
-	defer client.Close()
-	rows, err := client.MGet(context.Background(), `CRUD:pglc_demo.public.items:{"id":42}`).Result()
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("%v\n", rows)
-}
-```
-
-Variante TLS:
+Fija `Protocol: 2` (`go-redis/v9` usa RESP3 por defecto si omites `Protocol`):
 
 ```go
 package main
@@ -103,57 +78,53 @@ import (
 )
 
 func main() {
+	// Loopback plaintext: omit TLSConfig. Production mTLS shown below:
 	ca, err := os.ReadFile("./ca.crt")
 	if err != nil { panic(err) }
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(ca) { panic("invalid CA") }
 	cert, err := tls.LoadX509KeyPair("./client.crt", "./client.key")
 	if err != nil { panic(err) }
+
 	client := redis.NewClient(&redis.Options{
-		Addr: "cache.example:6380", Password: os.Getenv("PGLC_RESP_TOKEN"), Protocol: 2,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "cache.example", RootCAs: roots, Certificates: []tls.Certificate{cert}},
+		Addr:     "cache.example:6380",
+		Password: os.Getenv("PGLC_RESP_TOKEN"),
+		Protocol: 2,
+		TLSConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			ServerName:   "cache.example",
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+		},
 	})
 	defer client.Close()
+
 	rows, err := client.MGet(context.Background(), `CRUD:app.public.items:{"id":42}`).Result()
 	if err != nil { panic(err) }
 	fmt.Printf("%v\n", rows)
 }
 ```
 
-## Node.js (redis v4) {#nodejs}
-
-Instale con `npm install redis@^4`. Redis v4 usa RESP2 de forma predeterminada.
-
-```js
-import { createClient } from 'redis';
-
-const client = createClient({
-  socket: { host: '127.0.0.1', port: 56379 },
-  password: process.env.PGLC_RESP_TOKEN,
-});
-client.on('error', console.error);
-await client.connect();
-try {
-  console.log(await client.mGet(['CRUD:pglc_demo.public.items:{"id":42}']));
-} finally {
-  await client.quit();
-}
-```
-
-Variante TLS:
+### Node.js (`redis@^4`) {#nodejs}
 
 ```js
 import { readFileSync } from 'node:fs';
 import { createClient } from 'redis';
 
+// For loopback demo, omit `tls`, `servername`, `ca`, `cert`, `key` and set port: 56379.
 const client = createClient({
   socket: {
-    host: 'cache.example', port: 6380, tls: true, servername: 'cache.example',
+    host: 'cache.example',
+    port: 6380,
+    tls: true,
+    servername: 'cache.example',
     ca: [readFileSync('./ca.crt')],
-    cert: readFileSync('./client.crt'), key: readFileSync('./client.key'),
+    cert: readFileSync('./client.crt'),
+    key: readFileSync('./client.key'),
   },
   password: process.env.PGLC_RESP_TOKEN,
 });
+
 client.on('error', console.error);
 await client.connect();
 try {
@@ -163,61 +134,45 @@ try {
 }
 ```
 
-## Python (redis-py) {#python}
-
-Instale con `python -m pip install redis`.
+### Python (`redis`) {#python}
 
 ```python
 import os
 import redis
 
-client = redis.Redis(host="127.0.0.1", port=56379,
-                     password=os.environ["PGLC_RESP_TOKEN"],
-                     decode_responses=True, protocol=2)
-print(client.execute_command('MGET', 'CRUD:pglc_demo.public.items:{"id":42}'))
+client = redis.Redis(
+    host="cache.example",
+    port=6380,
+    password=os.environ["PGLC_RESP_TOKEN"],
+    decode_responses=True,
+    protocol=2,
+    ssl=True,
+    ssl_ca_certs="./ca.crt",
+    ssl_certfile="./client.crt",
+    ssl_keyfile="./client.key",
+    ssl_cert_reqs="required",
+    ssl_check_hostname=True,
+)
+print(client.execute_command("MGET", 'CRUD:app.public.items:{"id":42}'))
 client.close()
 ```
 
-Variante TLS:
+## Respuestas de error {#errors}
 
-```python
-import os
-import redis
-
-client = redis.Redis(host="cache.example", port=6380,
-                     password=os.environ["PGLC_RESP_TOKEN"],
-                     decode_responses=True, protocol=2, ssl=True,
-                     ssl_ca_certs="./ca.crt", ssl_certfile="./client.crt",
-                     ssl_keyfile="./client.key", ssl_cert_reqs="required",
-                     ssl_check_hostname=True)
-print(client.execute_command('MGET', 'CRUD:app.public.items:{"id":42}'))
-client.close()
-```
-
-## Errores y límites {#errors}
-
-| Respuesta | Causa |
+| Respuesta | Significado y acción |
 |---|---|
-| `NOAUTH Authentication required` | Autentique primero la conexión. |
-| `WRONGPASS invalid authentication token` | El token o el nombre de usuario opcional es incorrecto. |
-| `ERR MGET accepts at most 1024 keys` | El comando tiene 1.025 claves; divida el lote. |
-| `ERR invalid argument count` | El parser rechazó demasiados argumentos; un MGET con 1.026 claves o más supera el límite de argumentos. |
-| `ERR busy: relation locked, retry` | La cola de fallos aplazados está llena mientras la relación sigue bloqueada; reintente la solicitud. |
-| `ERR response exceeds limit` | Reduzca el tamaño del lote o de la carga de la fila. |
-| `ERR PostgreSQL: …` | Error de PostgreSQL o SPI, incluidos los tiempos de espera o la cancelación de sentencias o bloqueos de PostgreSQL. |
-| `ERR MGET deadline exceeded` | Venció el plazo agregado explícito de MGET, también mientras esperaba en la cola por un bloqueo de relación; es distinto de los tiempos de espera de sentencias o bloqueos de PostgreSQL. |
-| `ERR KVik key targets a different database` | Usa la base de datos configurada para el endpoint RESP. |
-| `ERR unknown KVik table mapping` | Comprueba que la clave nombre un esquema y una tabla asociados. |
-| `ERR key must use CRUD:database.schema.table:{primary-key-json}` | Usa el formato completo de clave CRUD. |
-| `ERR KVik key must end with a primary-key JSON object` | Termina el ámbito de tabla con un objeto JSON de clave primaria. |
-| `ERR invalid CRUD cache scope` | Solo para `INVALIDATE`: el ámbito indicado no es un ámbito CRUD admitido. |
+| `NOAUTH Authentication required` | Envía `AUTH <token>` antes de emitir comandos. |
+| `WRONGPASS invalid authentication token` | El token o el nombre de usuario opcional no coincide con la configuración. |
+| `ERR MGET accepts at most 1024 keys` | Divide los lotes que superen `1.024` claves. |
+| `ERR invalid argument count` | La solicitud alcanzó el límite del parser (`>= 1.026` claves). |
+| `ERR response exceeds limit` | La respuesta agregada superó `66.560` bytes; reduce el tamaño del lote. |
+| `ERR busy: relation locked, retry` | La cola de fallos aplazados por worker está llena por contención de bloqueos DDL; reintenta con backoff. |
+| `ERR MGET deadline exceeded` | El `statement_timeout_ms` agregado venció mientras la solicitud estaba en cola o leyendo. |
+| `ERR PostgreSQL: …` | Error de ejecución SPI, de `lock_timeout` o de `statement_timeout`. |
+| `ERR KVik key targets a different database` | La `<db>` de la clave es distinta de `pg_local_cache.database`. |
+| `ERR unknown KVik table mapping` | La tabla no está asociada mediante `local_cache.attach_table()`. |
+| `ERR key must use CRUD:database.schema.table:{primary-key-json}` | Corrige el prefijo de la clave o la sintaxis de los delimitadores. |
+| `ERR KVik key must end with a primary-key JSON object` | La clave primaria debe ser un objeto JSON `{"col":val}`. |
+| `ERR invalid CRUD cache scope` | El argumento de `INVALIDATE` debe ser `CRUD`, `CRUD:<db>`, `CRUD:<db>.<schema>.<table>` o una sola clave. |
 
-RESP usa una conexión independiente y no forma parte de la transacción SQL del cliente. Para transacciones SQL, use PostgreSQL directamente; consulte la [guía de invalidación](cache-invalidation.md).
-
-## Limpiar la demostración {#stop-the-demo}
-
-```sh
-docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down
-```
-
-`local_cache.mget(regclass, anyarray)` de 2.x se eliminó en la versión 3.0.0; consulte la [guía de actualización](UPGRADING.md).
+Los workers RESP se ejecutan en transacciones cortas e independientes bajo `pg_local_cache.role`. Mantén las transacciones SQL, `SELECT ... FOR UPDATE` y las lecturas de tus propias escrituras no confirmadas en tu conexión SQL.

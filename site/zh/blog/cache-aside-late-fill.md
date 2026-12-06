@@ -1,53 +1,55 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: zh
 translation_key: blog-cache-aside-late-fill
-title: PostgreSQL 缓存失效：延迟填充竞态
-description: 逐步分析旧读取如何在提交后重新填入已删除的缓存键，并理解发布屏障、快照、回滚与请求本地缓存。
+title: "PostgreSQL Cache-Aside 中的延迟回填竞态"
+description: "为什么在 UPDATE 之后删除缓存键仍可能留下过期值，以及提交前发布屏障如何关闭 pg_local_cache 3.1.0 中的这一竞态窗口。"
 permalink: /zh/blog/cache-aside-late-fill/
-date: '2026-09-22'
-last_modified_at: "2026-10-04"
+date: "2026-09-22"
+last_modified_at: "2026-12-06"
 topic: correctness
 ---
 
-> **2026-10-04 版本说明：** SQL `mget` 已在 3.0.0 中移除；现在由 RESP `MGET` 提供替代功能。
+# PostgreSQL Cache-Aside 中的延迟回填竞态 {#cache-invalidation-and-the-late-fill-race}
 
-# 缓存失效与延迟填充竞态 {#cache-invalidation-and-the-late-fill-race}
+"提交数据库更新之后再删除缓存键"在并发下会失效，原因很简单：`DEL` 只能删除已经在缓存中的键，无法阻止尚未写入缓存的进行中数据库读取。
 
-“数据库更新后删除缓存键”仍留下一个时序问题：另一个请求可能已经在加载旧值。删除移除的是当前存在的条目，不会取消仍在途中的结果。
+## 逐步分析竞态 {#two-requests}
 
-## 跟踪两个请求 {#two-requests}
+假设 `items.id = 42` 的值为 `revision = 0`，读取者 A 未命中外部缓存：
 
-假设 PostgreSQL 保存 revision 0，应用使用 cache-aside 读取。即使写者在提交之后使缓存失效，也可能发生以下顺序：
-
-| 步骤 | 读者 A | 写者 B |
+| 步骤 | 读取者 A | 写入者 B |
 |---|---|---|
-| 1 | 缓存未命中，读取 revision 0 | |
-| 2 | 在存储结果前暂停 | 将该行更新为 revision 1 |
-| 3 | | 提交并删除缓存键 |
-| 4 | 发布先前读取的 revision 0 | |
-| 5 | 后续请求读到过期缓存值 | |
+| 1 | 未命中缓存，从 PostgreSQL 读取 `revision = 0` | — |
+| 2 | 在写入缓存前暂停 | 将第 `42` 行更新为 `revision = 1` |
+| 3 | — | 提交事务并执行 `DEL` |
+| 4 | 醒来，并将过期的 `revision = 0` 写入缓存 | — |
+| 5 | 之后的每个读取者都会看到过期的 `revision = 0` | — |
 
-TTL 可以限制该值保持可用的时间，却无法使第 4 步变得正确。将删除移到提交之前，会产生另一个时间窗口，使读者能够用旧的已提交数据库状态重新填充缓存。[PostgreSQL 与 Redis 指南](../docs/postgresql-redis-cache.md)解释应用 cache-aside 与数据库本地行缓存的边界。
+添加 TTL 只能限制第 5 步持续的时间，无法阻止第 4 步。把 `DEL` 移到 `COMMIT` 之前只是改变了窗口的位置：并发读取者会从尚未提交的快照中重新加载 `revision = 0`。
 
-## 不仅检查查找，也检查发布 {#publication}
+## 为什么发布前必须检查屏障 {#publication}
 
-缓存填充需要证明：结果在发布时仍然符合使用条件。在 `pg_local_cache` 2.0 中，写入为受影响的键或关系设置屏障；填充携带代次信息，存在记录的缓存项携带元组可见性信息。代次变化可以拒绝旧填充。无法安全使用缓存项的读取会回退到 PostgreSQL。
+在 `pg_local_cache` 3.1.0 中，附加的表带有扩展所有的触发器，它们会在写事务内收集脏主键，并通过 `RegisterXactCallback` 注册提交前屏障：
 
-这些检查属于一条特定的 PostgreSQL 读取路径，不会把RESP 接口变成通用 Redis 服务器，也不会使应用已经复制到其他位置的值失效。
+1. 当写入者 B 进入提交前阶段时，脏键的缓存项会被标记为无效；没有缓存项的键则在分区内存中获得一个**脏键标记**。
+2. 当读取者 A 完成 SPI 查询并尝试发布 `revision = 0` 时，worker 会将其捕获的读取代数与分区当前的屏障代数进行比较，并检查是否存在活动的脏键标记。
+3. 由于写入者 B 已先发布屏障，读取者 A 会丢弃其缓存写入（仍返回它读取到的快照行），而不会污染共享内存。
 
-## 同时测试回滚与提交 {#test-transactions}
+关于标记溢出如何干净地扩大为关系级和全局屏障，请参见[提交屏障式缓存失效](/zh/docs/cache-invalidation)。
 
-在一次性数据库上执行[双会话测试](../docs/cache-invalidation.md#test-with-two-sessions)。在一个会话预热该行，在另一个会话更新该行但保持事务打开。检查三个现象：
+## 同时检查 `COMMIT` 与 `ROLLBACK` {#test-transactions}
 
-1. 写者通过源表路径能够读取自己的改动。
-2. 写事务仍打开时，另一个会话仍看到已提交的值。
-3. 回滚后保留原值；提交后，`READ COMMITTED` 下的新语句看到新 revision。
+你可以在两个终端中使用[本地快速开始](/zh/docs/QUICKSTART)复现这两种情况：
 
-第三个条件指的是新语句。较早开始的语句，无需在执行途中采用更新的快照。[事务约定](../docs/TECHNICAL.md#transaction-consistency)还说明了哪些模式会绕过缓存。需要行锁时使用普通 SQL。
+1. 通过 `MGET` 预热键 `42`，然后在 `psql` 中执行 `BEGIN; UPDATE public.items SET revision = revision + 1 WHERE id = 42;`。
+2. 在写入未提交期间，RESP 读取者仍会看到之前已提交的版本（`READ COMMITTED`），而写入者自己的 SQL 会话则能看到其未提交的更改。
+3. 执行 `ROLLBACK;`：提交前回调会丢弃本地脏键，因此预热的缓存项保持有效。若改为执行 `COMMIT;`，提交前屏障会使键 `42` 失效，下一次 `MGET` 会重新填充新版本。
 
-## 检查应用中的下一层缓存 {#application-cache}
+## 关注上层的下一层缓存 {#application-cache}
 
-请求本地的 DataLoader 可能仍保存修改前加载的值。数据库失效机制无法移除这个 JavaScript 对象。发生修改后，应按照应用授权与结果约定，清除或替换受影响的 loader 条目。将 loader 限定在单个请求范围内。
-
-[批处理指南](../docs/batch-primary-key-lookups.md#graphql-dataloader-and-n1-reads)区分了请求记忆化与共享行缓存。排查过期响应时，应从数据库快照到响应对象，追踪每一个存储位置。某个边界上的正确性，不会自动清除其他位置的数据。
+数据库侧的失效无法清除 Node.js 或 Go 服务内部请求本地的 `DataLoader` 或进程内 `Map`。请将请求级记忆化严格限定在单个请求范围内，或在任何变更后显式清除受影响的 loader 键。

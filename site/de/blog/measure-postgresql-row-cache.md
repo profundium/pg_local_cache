@@ -1,76 +1,57 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: de
 translation_key: blog-measure-postgresql-row-cache
-title: "Wann ein PostgreSQL-Zeilen-Cache hilft: den gesamten Lesepfad messen"
-description: Einen fairen Vergleich des PostgreSQL-Zeilen-Caches mit vorbereitetem SQL und RESP MGET entwerfen. Warme Lesevorgänge, Fehltreffer, Batch-Größen, Schreibvorgänge und Client-Kosten getrennt messen.
-permalink: /de/blog/measure-postgresql-row-cache/
+title: "Einen PostgreSQL-Zeilen-Cache messen, ohne sich selbst zu täuschen"
+description: Ergebnisverträge zuerst angleichen, jeweils nur eine Workload-Dimension isolieren und die Benchmarks von pg_local_cache 3.1.0 mit bench/ und benchmark_report.py reproduzieren.
 date: "2026-09-22"
-last_modified_at: "2026-10-04"
+last_modified_at: "2026-12-06"
 topic: performance
 ---
 
-# Wann ein PostgreSQL-Zeilen-Cache hilft {#when-a-postgresql-row-cache-helps}
+# Einen PostgreSQL-Zeilen-Cache messen, ohne sich selbst zu täuschen {#when-a-postgresql-row-cache-helps}
 
-Eine Datenbank kann jede Seite aus dem Speicher liefern und trotzdem Zeit mit
-Abfragen, Sichtbarkeitsprüfungen und der Erstellung von Ergebnissen verbringen.
-Ein Zeilen-Cache versucht, einen Teil dieser wiederholten Arbeit zu vermeiden.
-Er fügt aber auch Schlüsselverarbeitung, Cache-Prüfungen und
-Serialisierungskosten hinzu. Die nützliche Frage ist, ob die vollständige
-Anwendungsanfrage für Ihre Arbeitslast günstiger wird.
+Selbst wenn PostgreSQL jede Seite aus `shared_buffers` bedient, pinnt ein vorbereitetes `SELECT` per Primärschlüssel weiterhin Buffer-Seiten, prüft die MVCC-Sichtbarkeit, projiziert Spalten und serialisiert Zeilen. `pg_local_cache` verlagert geeignete Lesevorgänge ganzer Zeilen auf einen authentifizierten RESP2-`MGET`-Worker, der vorab reservierten Shared Memory liest. Dafür kommen Schlüssel-Kanonisierung, Probes auf Partitions-`LWLock`s und CRC32C-Prüfungen hinzu.
 
-> **Versionshinweis vom 04.10.2026:** Die SQL-API `local_cache.mget(regclass, anyarray)` aus 2.x wurde in 3.0.0 entfernt; verwenden Sie RESP `MGET` für Zeilen-Lesevorgänge.
+Ob sich dieser Tausch lohnt, hängt von Ihrem tatsächlichen Anfragevertrag ab.
 
-`pg_local_cache` stellt für Lesezugriffe auf vollständige Zeilen den expliziten RESP-Endpunkt `MGET` bereit. Gewöhnliche `SELECT`-Abfragen behalten ihren normalen PostgreSQL-Ausführungspfad. Ein warmer `shared_buffers`-Cache und ein warmer Zeilen-Cache sind daher unterschiedliche Versuchsbedingungen.
+## Zuerst den exakten Ergebnisvertrag angleichen {#result-contract}
 
-## Ergebnisvertrag zuerst festhalten {#result-contract}
+Bevor Sie Zahlen vergleichen:
 
-Vergleichen Sie dieselben Schlüssel, Spalten und dieselbe Ausgabeform. Wenn die
-Anwendung nur zwei Spalten benötigt, misst der Vergleich dieser SQL-Projektion
-mit vollständigen serialisierten Zeilen unterschiedliche Arbeit. Wenn Aufrufer
-Duplikate, Eingabereihenfolge und ein Null-Ergebnis für jeden fehlenden Schlüssel
-erwarten, beziehen Sie diese Ausrichtung in jeden Client ein.
+1. **Spalten und Serialisierung angleichen**: Wer eine SQL-Projektion mit zwei Spalten gegen eine serialisierte JSON-Nutzlast einer vollständigen Zeile vergleicht, misst unterschiedliche Nutzlasten, nicht denselben Lesepfad.
+2. **Batch-Reihenfolge und fehlende Schlüssel angleichen**: Erwarten Aufrufer ein Ausgabeelement pro Eingabeschlüssel (inklusive doppelter Schlüssel und `NULL`-/`nil`-Lücken), nehmen Sie `WITH ORDINALITY` oder eine clientseitige Neuausrichtung in die SQL-Baseline auf. Siehe `examples/node-postgres/queries.mjs`: Dort richtet das Node-Harness beide Pfade identisch aus.
 
-Der erhaltene [Node.js-Quellcode](https://github.com/profundium/pg_local_cache/blob/master/examples/node-postgres/queries.mjs)
-enthält die vorbereitete `ANY`-Baseline und eine Hilfsfunktion, die die
-Eingabepositionen wiederherstellt. Das [geordnete `WITH ORDINALITY`-Beispiel](ordered-batch-reads.md#explicit-positions)
-zeigt die Positionsbehandlung in SQL. Beides benötigt die Erweiterung nicht.
+## Jeweils nur eine Dimension variieren {#workload-dimensions}
 
-## Pro Experiment nur eine Arbeitslastdimension ändern {#workload-dimensions}
-
-| Experiment | Konstant halten | Was es zeigt |
+| Experiment | Konstant halten | Was isoliert wird |
 |---|---|---|
-| Wiederholte warme Lesevorgänge | Schlüssel, Ergebnisform, Verbindungen | Wiederverwendung bereits gefüllter Einträge |
-| Kalte oder fehlende Schlüssel | Anfrageverteilung und Batch-Größe | Kosten von Quelltabellen und negativen Ergebnissen |
-| Größere Batches | Insgesamt angeforderte Schlüssel und Payload-Form | Einsparung bei Roundtrips gegenüber Arbeit pro Schlüssel |
-| Gleichzeitige Schreibvorgänge | Lese-/Schreibmix und Transaktionsgrenzen | Kosten von Invalidation, Refill und Sichtbarkeit |
-| Breitere Zeilen | Schlüsselverteilung und Client-Platzierung | Kosten von Serialisierung, Transport und Bypass nach Zeilengröße |
+| Warme wiederholte Treffer | Schlüsselmenge, Payload-Größe, Client-Anzahl | Reiner Treffer-Pfad gegenüber vorbereiteter SQL-Ausführung |
+| Kalte oder fehlende Schlüssel | Zipf- bzw. Uniform-Verteilung, Batch-Größe | SPI-Fehltreffer-Pfad und Wiederverwendung negativer Einträge |
+| Batch-Breite (`1`, `16`, `64`) | Gesamtzahl angeforderter Schlüssel, Payload-Bytes | Reduktion der Roundtrips gegenüber der Antwortgrenze von 66.560 B |
+| Parallele Schreiber | Lese-Parallelität, `synchronous_commit` | Trigger-Overhead, Marker-Fences und Rate veralteter Lesevorgänge |
+| Breite Zeilen (`> 16 KiB`) | Schlüsselverteilung, Verbindungsanzahl | Schwellenwert für das Umgehen der Slab-Arena (`PGLC_ARENA_MAX_BLOCK`) |
 
-Ein ungeeigneter Lesevorgang darf die Quelltabelle verwenden. Prüfen Sie
-Zählerdeltas rund um jedes Experiment; eine niedrige Trefferrate allein
-diagnostiziert keine fehlerhafte Installation. Halten Sie SQL- und RESP-Zähler
-getrennt. Die [technische Referenz](../docs/TECHNICAL.md#health-and-monitoring)
-beschreibt `local_cache.stats()` und `local_cache.health()`.
+Betrachten Sie die Deltas von `local_cache.stats()` zusammen mit dem Durchsatz. Ein hoher Wert bei `fast_path_fallback_mapping_shape` oder `arena_admission_rejections_total` weist auf Schema- oder Budget-Abweichungen hin, nicht auf Netzwerk-Engpässe.
 
-## Gemeinsamen Runner verwenden und anschließend die Belege prüfen {#shared-runner}
+## Rohläufe reproduzieren und melden {#shared-runner}
 
-Führen Sie nach dem [Quickstart](../docs/QUICKSTART.md) den Vergleich des
-Repositorys aus:
+Für Vergleiche über mehrere Kerne und mit gepinnten Kernen gegen Valkey und vorbereitetes SQL führen Sie die Python-Suite 3.1.0 in `bench/` aus:
 
 ```bash
-./examples/benchmark.sh all > comparison.json
+PGLC_SERVER_CPUS=0-1 REPEATS=5 BATCHES=1 CLIENTS=256 KEY_SPACES=0,100000 \
+  python3 bench/run_bench.py pinned.jsonl
+```
+
+Für schnelle Checks auf einer Maschine gegen den lokalen Docker-Compose-Stack führen Sie den Node-Runner aus und formatieren seine schemavalidierte JSON-Ausgabe:
+
+```bash
+node examples/node-postgres/benchmark.mjs > comparison.json
 python3 scripts/benchmark_report.py comparison.json
 ```
 
-Der [Benchmark-Leitfaden](../docs/BENCHMARKS.md) listet Voraussetzungen,
-Arbeitslaststeuerung und Metriken auf. Bewahren Sie das Roh-JSON auf. Notieren
-Sie Erweiterungs- und Harness-Revisionen, PostgreSQL-Version, Rechner,
-Verbindungszahl und Client-Platzierung. Vergleichen Sie wiederholte Läufe,
-Latenzverteilungen und Serverressourcen zusammen mit dem Durchsatz. Ein kurzer
-Korrektheits-Smoke-Lauf ist kein veröffentlichbares Geschwindigkeitsergebnis.
-
-## An der Anwendungsgrenze entscheiden {#application-boundary}
-
-Vorbereitetes SQL und RESP `MGET` verwenden unterschiedliche Lesewege und Ergebnisverarbeitung. Ein Gewinn für das eine belegt keinen Gewinn für das andere. Messen Sie beide mit dem tatsächlichen Anfragemuster Ihrer Anwendung; ein einzelnes Ergebnis sagt die Leistung für andere Arbeitslasten nicht voraus.
-
-Behalten Sie gewöhnliches SQL bei, wenn Joins, Projektionen, Sperren oder nicht unterstützte Tabellenformen erforderlich sind oder der Cache keinen messbaren Nutzen bringt. Testen Sie für wiederholte Lesezugriffe auf vollständige Zeilen per Primärschlüssel RESP `MGET` mit derselben Clientarbeit, die Ihre Anwendung tatsächlich ausführt. Lesen Sie weiter im [Leitfaden zur Caching-Entscheidung](../docs/postgresql-caching.md) und beim [Invalidation-Experiment](../docs/cache-invalidation.md).
+Erfassen Sie die Build-ID der Erweiterung, die PostgreSQL-Version, das CPU-Pinning, die `p99`-Tail-Latenz und die Server-CPU neben dem Durchsatz. Veröffentlichen Sie die rohen JSONL- bzw. JSON-Läufe statt einer einzelnen herausgepickten Wiederholung. Den vollständigen Testaufbau finden Sie unter [Benchmarks (3.1.0)](../docs/BENCHMARKS.md).

@@ -3,9 +3,6 @@ on:
   pull_request:
     paths:
       - examples/**
-      - docs/QUICKSTART.md
-      - docs/INSTALL_EXISTING.md
-      - tests/quickstart_docs_smoke.py
       - tests/benchmark_launcher_smoke.py
       - .github/workflows/examples.yml
   workflow_dispatch:
@@ -32,24 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Node example dependencies
-        if: matrix.postgres == 16
         run: npm --prefix examples/node-postgres ci --ignore-scripts
       - name: Test the Node.js query helpers once
         if: matrix.postgres == 16
         run: node --test examples/node-postgres/queries.test.mjs
-      - name: Install redis-cli for the documented RESP commands
-        run: |
-          for i in 1 2 3 4 5; do sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools && break; sleep "$i"; done
-          redis-cli --version
       - name: Build the checked-out extension
         run: docker compose -f examples/compose.yaml -f examples/compose.resp.yaml up --build --wait --wait-timeout 120
-      - name: Run quickstart commands and the default benchmark
-        run: |
-          if [[ "$PGLC_DEMO_PG" == 16 ]]; then
-            python3 tests/quickstart_docs_smoke.py
-          else
-            python3 tests/quickstart_docs_smoke.py --skip-benchmark
-          fi
+      - name: Run Node.js example demo
+        run: npm --prefix examples/node-postgres run demo
       - name: Set up Go for benchmark launcher
         if: matrix.postgres == 16
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0

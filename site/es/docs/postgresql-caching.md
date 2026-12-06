@@ -2,40 +2,48 @@
 layout: doc
 lang: es
 translation_key: postgresql-caching
-title: Guía para decidir el almacenamiento en caché de PostgreSQL
-seo_title: "Guía de caché para PostgreSQL: páginas, filas, vistas o Redis"
-description: Compare la caché de páginas de PostgreSQL, SQL preparado, caché de filas completas, vistas materializadas y Redis según el trabajo que evita cada ruta de lectura.
-section: Guías
+title: Rutas de caché de PostgreSQL comparadas
+seo_title: "Caché de PostgreSQL: shared_buffers, Redis y pg_local_cache"
+description: Sigue una búsqueda por clave primaria y una actualización concurrente a través de shared_buffers, cache-aside con Redis, vistas materializadas y pg_local_cache para ver dónde gana y dónde pierde cada opción.
+section: Arquitectura y consistencia
 permalink: /es/docs/postgresql-caching.html
-last_modified_at: "2026-10-04"
+last_modified_at: "2026-12-06"
 ---
 
-# Guía para decidir el almacenamiento en caché de PostgreSQL {#postgresql-caching-decision-guide}
+# Rutas de caché de PostgreSQL comparadas {#postgresql-caching-decision-guide}
 
-Esta guía compara la caché de páginas de PostgreSQL, SQL preparado, caché de filas completas, vistas materializadas y Redis según el trabajo que evita cada opción.
+Cada opción de caché en la pila de PostgreSQL evita un trabajo distinto e introduce un modo de fallo distinto. En lugar de comparar nombres de producto, sigue **una búsqueda repetida por clave primaria** (`id = 42`) y **una `UPDATE` concurrente** a través de cada capa.
 
-## Empiece por el trabajo que repite {#start-with-the-work-you-repeat}
+## Dónde está realmente el trabajo {#start-with-the-work-you-repeat}
 
-| Necesidad | Opción | Trabajo que evita |
-|---|---|---|
-| Mantener en memoria las páginas de tablas e índices | `shared_buffers` de PostgreSQL y caché del sistema operativo | Lecturas de almacenamiento; SQL sigue ejecutándose |
-| Repetir una sentencia en una sesión | Sentencia preparada | Parseo y análisis repetidos |
-| Leer filas completas por clave primaria | `MGET` autenticado de RESP con `pg_local_cache` | Lecturas aptas de filas completas desde el origen |
-| Reutilizar joins o agregados | Vista materializada | Recalcular el resultado almacenado hasta que se actualice |
-| Compartir objetos entre servicios | Redis cache-aside | Lecturas de origen gestionadas por la aplicación |
+| Capa | Trabajo evitado en un acierto | Trabajo que queda en un acierto | Quién gestiona la invalidación |
+|---|---|---|---|
+| `shared_buffers` + caché de página del SO | E/S de disco o NVMe | Ejecución SQL, comprobaciones de visibilidad MVCC, proyección de tuplas, serialización JSON | Gestor de buffers de PostgreSQL (siempre actualizado) |
+| `SELECT ... WHERE id = ANY($1)` preparado | Parseo SQL y planificación de la consulta | Nodo del ejecutor, comprobaciones de snapshot MVCC, serialización en el protocolo | PostgreSQL (siempre actualizado) |
+| Vista materializada | Joins y agregaciones costosos | Escaneo de índice o heap de la tabla materializada | `REFRESH MATERIALIZED VIEW` manual |
+| Redis / Valkey externo cache-aside | Toda la CPU de lectura de PostgreSQL | Deserialización gestionada por la aplicación, salto de red, `DEL` en la escritura | Código de la aplicación (más un fallback por TTL) |
+| `pg_local_cache` (`RESP2 MGET`) | Parser y planificador SQL, comprobaciones MVCC, serialización `row_to_json` | Búsqueda con `LWLock` de partición, comprobación CRC32C, framing RESP sobre loopback o TLS | Triggers de la extensión y barreras pre-commit con `RegisterXactCallback` |
 
-### Páginas y SQL preparado {#pages-and-prepared-sql}
+## Sigue una búsqueda contra `shared_buffers` {#row-cache-vs-shared-buffers}
 
-[`shared_buffers`](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-SHARED-BUFFERS) almacena en caché páginas de la base de datos, no resultados finales de `SELECT`. PostgreSQL sigue comprobando la visibilidad, ejecutando la consulta y construyendo cada resultado. Una [sentencia preparada](https://www.postgresql.org/docs/18/sql-prepare.html) reduce el parseo repetido, pero sigue ejecutándose sobre el estado actual de la base de datos.
+PostgreSQL no cachea resultados de `SELECT`. Aunque cada página de heap e índice de `public.items` esté caliente en `shared_buffers`, una consulta SQL preparada (`SELECT row_to_json(i) FROM items i WHERE id = $1`) sigue fijando páginas del buffer, comprobando la visibilidad MVCC (`xmax`, `xmin`, estado de confirmación de la transacción), extrayendo columnas y serializando JSON en cada solicitud.
 
-Consulte [caché de filas frente a shared_buffers](row-cache-vs-shared-buffers.md) para ver el trabajo que queda en cada ruta.
+En un único núcleo físico fijado del servidor (2 vCPU, 256 clientes, clave caliente), esos pasos SQL por solicitud limitaron el SQL preparado a **23.200 req/s**, mientras que un acierto `MGET` de una sola clave en `pg_local_cache`, sin asignaciones, alcanzó **209.696 req/s** desde el mismo host PostgreSQL ([benchmarks 3.1.0](BENCHMARKS.md)).
 
-### Filas completas por clave primaria {#whole-rows-by-primary-key}
+El compromiso está en el alcance:
+- `shared_buffers` sirve **cada** consulta SQL, join, proyección y snapshot `REPEATABLE READ`.
+- `pg_local_cache` cachea **solo filas completas por clave primaria** mediante RESP2 `MGET`. Las sentencias `SELECT` normales nunca la consultan.
 
-`pg_local_cache` almacena filas completas en la memoria compartida acotada de PostgreSQL. Un `MGET` RESP autenticado puede devolver una fila apta en caché; el SQL ordinario nunca consulta esta caché. Los fallos de caché y las lecturas no aptas usan la tabla de origen. El endpoint usa un único rol de base de datos configurado y no comparte la transacción SQL ni la instantánea del cliente. Consulte la [guía de lotes](batch-primary-key-lookups.md), la [referencia técnica](TECHNICAL.md) y la [guía de invalidación](cache-invalidation.md).
+## Sigue una actualización concurrente frente a Redis cache-aside {#redis-cache-aside}
 
-### Vistas y cachés externos {#views-and-external-caches}
+Supón que `items.id = 42` tiene `revision = 0`. Un lector falla en Redis, consulta Postgres (`revision = 0`) y se pausa antes de llamar a `SET`. Mientras tanto, un escritor actualiza Postgres a `revision = 1`, confirma y ejecuta `DEL items:42` en Redis. Cuando el lector pausado continúa y ejecuta `SET`, Redis almacena `revision = 0` obsoleta hasta que expira el TTL. Con actualizaciones concurrentes intensas (tasa `unlimited` sobre 60k claves Uniform), aparecieron de forma consistente **1–2** entradas centinela obsoletas en nuestras sondas de 120 segundos con Valkey.
 
-Una [vista materializada](https://www.postgresql.org/docs/18/rules-materializedviews.html) de PostgreSQL almacena el resultado de una consulta y se actualiza cuando se solicita. Es adecuada para informes y agregados cuya frescura queda definida por el momento de actualización.
+Además, añadir `DEL` dentro o después de cada transacción de escritura supone un viaje de red extra para el escritor: `UPDATE + Valkey DEL` redujo el rendimiento de escritura un **28,9 %–63,7 %** frente a escrituras PostgreSQL normales, mientras que el seguimiento con triggers de `pg_local_cache` lo redujo un **3,6 %–8,2 %**.
 
-Redis es adecuado para objetos de aplicación compartidos entre procesos. La aplicación gestiona las claves, la serialización, los TTL y la invalidación. Consulte [PostgreSQL y Redis cache-aside](postgresql-redis-cache.md). Use la [guía de inicio rápido](QUICKSTART.md) para probar la caché de filas.
+Consulta [Invalidación de caché con barreras de commit](cache-invalidation.md) para ver cómo `pg_local_cache` bloquea los llenados obsoletos mediante marcadores de claves modificadas previos al commit.
+
+## Elige la capa más simple que encaje {#decision-criteria}
+
+- **Mantén PostgreSQL normal con `shared_buffers`** cuando la latencia SQL ya cumpla tu presupuesto, o cuando las consultas dependan de joins, filtros `WHERE`, agregados, proyecciones de columnas, RLS, tablas particionadas o `SELECT ... FOR UPDATE`.
+- **Usa Redis o Valkey** cuando necesites claves efímeras con expiración por TTL, sorted sets, contadores, streams, pub/sub, caché entre bases de datos, o lecturas que deban escalar de forma independiente en nodos de caché separados.
+- **Usa `pg_local_cache`** cuando PostgreSQL siga siendo la única base de datos de referencia, las cargas lean filas completas por clave primaria de forma intensiva y los llenados obsoletos de cache-aside con escrituras concurrentes sean inaceptables.

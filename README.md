@@ -1,56 +1,84 @@
-# pg_local_cache
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/public/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="site/public/logo.svg">
+    <img src="site/public/logo.svg" alt="pg_local_cache mark" width="60" height="60">
+  </picture>
 
-pg_local_cache is a PostgreSQL extension that serves complete rows by primary key over authenticated RESP2 MGET. It keeps PostgreSQL as the source of truth and stores bounded row entries in shared memory.
+  <h1>pg_local_cache</h1>
 
-Version 3.1.0 replaces fixed-width row slots with compact descriptors and on-demand 64 KiB slabs, so byte capacity follows the configured memory budget and can hold millions of small keys when row sizes fit. It partitions cache locks, adds an allocation-free single-key hit path and cheaper write tracking, defers misses blocked by relation locks, and closes stale-read races with pre-commit fences.
+  <p>A C extension for PostgreSQL 14–18 that caches serialized whole rows by primary key in preallocated shared memory, serves them over authenticated RESP2 <code>MGET</code>, and invalidates modified rows before commit.</p>
 
-![Architecture: RESP readers use a bounded shared cache; SQL writers invalidate entries at commit.](docs/diagrams/architecture.svg)
+  <p>
+    <a href="https://profundium.github.io/pg_local_cache/"><strong>Documentation</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="docs/QUICKSTART.md"><strong>Quickstart</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="docs/BENCHMARKS.md"><strong>Benchmarks (3.1.0)</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="CHANGELOG.md"><strong>Changelog</strong></a>
+  </p>
 
-## Benchmarks
+  <p>
+    <img src="https://img.shields.io/badge/PostgreSQL-14--18-161514?style=flat-square" alt="PostgreSQL 14-18">
+    <img src="https://img.shields.io/badge/release-3.1.0-D94826?style=flat-square" alt="Release 3.1.0">
+    <img src="https://img.shields.io/badge/protocol-RESP2%20MGET-157F5C?style=flat-square" alt="RESP2 MGET">
+    <img src="https://img.shields.io/badge/license-MIT-645E56?style=flat-square" alt="MIT License">
+  </p>
+</div>
 
-All figures below use final 3.1.0 build c431bcc.
+## How it works
 
-- **Reads per pinned vCPU pair:** 1 pair: 210k requests/s for pg_local_cache vs 180k for best Valkey (io-threads=1); 2 pairs: 337k vs 266k (io-threads=4); 4 pairs: 361k vs 357k (io-threads=8), with 5.24 vs 7.95 server vCPU. Valkey io-threads=1 used the least CPU per request; prepared SQL was far behind in pinned single-key tests.
-- **Wide MGET:** With all 16 vCPUs available, observed median MGET 16/64 throughput differences with Valkey io-threads=8 ranged from about −2.15% to +1.26%. Observed ranges did not overlap in any of the four 64-key comparisons, so these samples do not establish statistical equivalence; the runs were client/network-bound. With io-threads=1, random-key MGET 16 at 256 clients measured 116,130 vs 97,489 req/s (19.1% higher for pg_local_cache). pg_local_cache had higher p99 for random-key MGET 64 at 256 clients (43.52 vs 40.37 ms).
-- **Writes:** pg_local_cache overhead was 3.6–8.2% for UPDATE and 3.7–5.5% for INSERT. UPDATE plus Valkey DEL was 28.9–63.7% below plain-table UPDATE throughput.
-- **Stale probes:** pg_local_cache had 0 stale entries; Valkey cache-aside retained 2 Uniform and 1 Zipf stale entries after 120 seconds. The pg_local_cache Zipf reader hit a harness startup-equivalence failure, but its stale check still ran and found 0.
-- **One-hour soak:** 252M MGET plus 72M UPDATE; worker RssAnon stayed flat, with maximum growth of 44 kB. [Full results, raw data, and method](docs/BENCHMARKS.md).
-## Quickstart
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/architecture.svg">
+    <img src="docs/diagrams/architecture.svg" alt="pg_local_cache architecture: RESP2 MGET read path through partitioned shared memory and SQL pre-commit invalidation fences" width="100%">
+  </picture>
+</p>
 
-```sh
+- **Bounded shared memory**: Preallocated at postmaster startup (`pg_local_cache.memory_budget_mb`, default `384 MiB`), partitioned across independent `LWLock` shards (`lock_partitions`, default `64`) with `64 KiB` slab pages (`256 B`–`16 KiB` classes) and CRC32C payload verification.
+- **Allocation-free single-key fast path**: Single-key `MGET` lookups on 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary keys serialize directly from shared memory without per-request heap allocation.
+- **Pre-commit write fences**: Extension-owned `ALWAYS` triggers record dirty keys transaction-locally; `RegisterXactCallback` invalidates cached slots and publishes dirty-key markers before commit so concurrent misses never populate stale values. `ROLLBACK` discards local dirty state cleanly.
+- **Deferred locked misses**: If `AccessShareLock` is busy during an SPI miss, workers defer only the blocked client into a bounded per-worker queue (`max_deferred_misses`, default `8`) rather than stalling other clients on the same event loop.
+
+## Measured performance (`3.1.0`, build `c431bcc`)
+
+Two private-network VMs (16 vCPU Xeon Gold 6354 each, `10.4 Gbit/s`, `0.143 ms` RTT, PostgreSQL 16.15, Go/pgx, `166 B` JSON rows):
+
+| Workload | `pg_local_cache` | Baseline / comparison |
+|---|---:|---|
+| 1 pinned core pair (`2 vCPU`, 256 clients, hot key, 1-key `MGET`) | **209,696 req/s** (`1.99` vCPU) | Valkey `io-threads=1`: `180,141` req/s · Valkey `io-threads=2`: `91,478` · Prepared SQL: `23,200` |
+| 4 pinned core pairs (`8 vCPU`, 256 clients, hot key, 1-key `MGET`) | **360,968 req/s** (`5.24` vCPU) | Valkey `io-threads=8`: `357,161` req/s (`7.95` vCPU) — client/network ceiling |
+| Write overhead vs plain PostgreSQL tables | **3.6%–8.2%** `UPDATE` · **3.7%–5.5%** `INSERT` | Plain SQL writes + `Valkey DEL`: `28.9%–63.7%` throughput drop |
+| 120s concurrent stale probes & 1-hour soak | **0** stale entries · **<= 44 kB** RSS growth | Valkey cache-aside: `2` stale (Uniform) / `1` (Zipf); soak ran `252M` `MGET` + `72M` `UPDATE` |
+
+> Note: In the 120s Zipf stale probe, the `pg_local_cache` reader aborted on a harness startup-equivalence check (`0` reads recorded; its end-of-run scan found `0` stale rows). Full 16-vCPU tables, caveats, and reproduction steps: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Try locally
+
+```bash
 docker compose -f examples/compose.yaml -f examples/compose.resp.yaml up --build --wait
 export REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789
 redis-cli -2 -p 56379 MGET 'CRUD:pglc_demo.public.items:{"id":42}'
 ```
 
-Stop the demo with `docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down`.
-
-## Install
-
-Install the 3.1.0 package for your PostgreSQL major version, or build from source: [installation guide](docs/INSTALL_EXISTING.md). From 3.0.0, replace the library and restart PostgreSQL, then run `ALTER EXTENSION pg_local_cache UPDATE;` in each database; the 3.1.0 SQL migration is a no-op. See [upgrade guide](docs/UPGRADING.md#upgrade-from-300).
-
-## Fit
-
-| Fits | Does not fit |
-|---|---|
-| Repeated reads of complete rows by primary key | Arbitrary SQL result caching |
-| Bounded local cache with PostgreSQL as source of truth | Cross-database or distributed cache |
-| RESP clients that can use MGET | SQL transaction reads through the RESP endpoint |
+Tear down with `docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down`.
 
 ## Documentation
 
-- [Try locally](docs/QUICKSTART.md)
-- [RESP clients](docs/resp.md)
-- [Benchmarks](docs/BENCHMARKS.md)
-- [Technical reference](docs/TECHNICAL.md)
-- [Upgrading to 3.1.0](docs/UPGRADING.md)
-- [PostgreSQL caching guide](docs/postgresql-caching.md)
-- [PostgreSQL and Redis](docs/postgresql-redis-cache.md)
-- [Batch primary-key lookups](docs/batch-primary-key-lookups.md)
-- [Row cache vs shared_buffers](docs/row-cache-vs-shared-buffers.md)
-- [Cache invalidation](docs/cache-invalidation.md)
+| Guide | What it covers |
+|---|---|
+| [Quickstart (Docker Compose)](docs/QUICKSTART.md) | Boot a disposable Postgres 16 container and verify hits, commit, and rollback |
+| [Install on PostgreSQL 14–18](docs/INSTALL_EXISTING.md) | Debian/RPM packages, PGXN/PGXS build, mTLS setup, `attach_table()` |
+| [RESP2 clients & batching](docs/resp.md) | `redis-cli`, Go, Node.js, Python examples, TLS/mTLS, and ordered `MGET` |
+| [Caching paths compared](docs/postgresql-caching.md) | Trace reads and concurrent writes across `shared_buffers`, Redis, and `pg_local_cache` |
+| [Commit-fenced invalidation](docs/cache-invalidation.md) | Trigger lifecycle, pre-commit dirty markers, `ROLLBACK`, and deliberate bypasses |
+| [Technical reference](docs/TECHNICAL.md) | Slab arena layout, deferred locked misses, all 30 GUCs, SQL API, and metrics |
+| [Upgrading (3.1.0 & 2.x)](docs/UPGRADING.md) | Moving from 3.0.0 or 2.x, new 3.1.0 settings, and 2.0.4 rollback steps |
+| [Benchmarks (3.1.0)](docs/BENCHMARKS.md) | Pinned-core, 16-vCPU `MGET`, write overhead, stale probes, and 1-hour soak |
 
-Using 2.x? Documentation for 2.0.4: https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs
+Using `2.x`? Archived documentation remains at [v2.0.4/docs](https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs).
 
 ## License
 
