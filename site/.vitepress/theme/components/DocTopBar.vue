@@ -3,7 +3,7 @@ import { useData, withBase } from 'vitepress'
 import { computed, ref } from 'vue'
 import { useLocaleStrings } from '../../locales/useLocaleStrings'
 
-const { page, theme } = useData()
+const { page, theme, frontmatter } = useData()
 const { ui, localizePath } = useLocaleStrings()
 const copied = ref(false)
 
@@ -12,22 +12,62 @@ interface SidebarGroup {
   items?: Array<{ text: string; link: string }>
 }
 
+type TopicKey = keyof typeof ui.value.blog.topics
+
+function stripLocalePrefix(path: string): string {
+  return path.replace(/^\/(ru|de|es|fr|zh)(?=\/|$)/, '') || '/'
+}
+
 const crumbs = computed(() => {
   const rel = `/${page.value.relativePath.replace(/\.md$/, '').replace(/\/index$/, '')}`
+  const normalized = stripLocalePrefix(rel)
+
+  if (normalized === '/blog') {
+    return {
+      rootLabel: 'pg_local_cache',
+      rootHref: withBase(localizePath('/')),
+      section: null as string | null,
+      title: ui.value.docBar.blogRoot,
+      showCopy: false,
+    }
+  }
+
+  if (normalized.startsWith('/blog/')) {
+    const topic = frontmatter.value.topic as TopicKey | undefined
+    const section = topic && topic in ui.value.blog.topics ? ui.value.blog.topics[topic] : null
+    return {
+      rootLabel: ui.value.docBar.blogRoot,
+      rootHref: withBase(localizePath('/blog/')),
+      section,
+      title: page.value.title || 'Post',
+      showCopy: true,
+    }
+  }
+
+  const rootLabel = ui.value.docBar.docsRoot
+  const rootHref = withBase(localizePath('/docs/QUICKSTART'))
   const groups = (theme.value.sidebar ?? []) as SidebarGroup[]
   for (const group of groups) {
     for (const item of group.items ?? []) {
       if (item.link === rel) {
+        const groupText = group.text?.trim()
         return {
-          section: group.text ?? ui.value.docBar.docsRoot,
+          rootLabel,
+          rootHref,
+          section: groupText && groupText !== rootLabel ? groupText : null,
           title: item.text,
+          showCopy: true,
         }
       }
     }
   }
+
   return {
-    section: ui.value.docBar.docsRoot,
+    rootLabel,
+    rootHref,
+    section: null as string | null,
     title: page.value.title || 'Overview',
+    showCopy: true,
   }
 })
 
@@ -53,14 +93,17 @@ async function copyPageContent() {
 <template>
   <div class="pglc-doc-topbar" aria-label="Document context">
     <nav class="pglc-breadcrumbs" aria-label="Breadcrumb">
-      <a :href="withBase(localizePath('/docs/QUICKSTART'))" class="pglc-crumb-link">{{ ui.docBar.docsRoot }}</a>
-      <span class="pglc-crumb-sep" aria-hidden="true">/</span>
-      <span class="pglc-crumb-section">{{ crumbs.section }}</span>
+      <a :href="crumbs.rootHref" class="pglc-crumb-link">{{ crumbs.rootLabel }}</a>
+      <template v-if="crumbs.section">
+        <span class="pglc-crumb-sep" aria-hidden="true">/</span>
+        <span class="pglc-crumb-section">{{ crumbs.section }}</span>
+      </template>
       <span class="pglc-crumb-sep" aria-hidden="true">/</span>
       <span class="pglc-crumb-current">{{ crumbs.title }}</span>
     </nav>
 
     <button
+      v-if="crumbs.showCopy"
       type="button"
       class="pglc-copy-page-btn"
       :aria-label="copied ? ui.docBar.copiedPage : ui.docBar.copyPage"
@@ -120,6 +163,8 @@ async function copyPageContent() {
   font-size: 13px;
   color: var(--vp-c-text-3);
   flex-wrap: wrap;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .pglc-crumb-link {
@@ -144,6 +189,7 @@ async function copyPageContent() {
 .pglc-crumb-current {
   color: var(--vp-c-text-1);
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .pglc-copy-page-btn {
@@ -158,6 +204,7 @@ async function copyPageContent() {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  flex-shrink: 0;
   transition: border-color 150ms ease, color 150ms ease;
 }
 

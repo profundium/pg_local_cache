@@ -79,5 +79,5 @@ Al detener Compose se descarta la base de datos en `tmpfs` y el host queda intac
 
 - Conecta [clientes RESP2 de Go, Node.js o Python](resp.md)
 - Sigue la [invalidación de caché con barreras de commit](cache-invalidation.md)
-- [Instala en un servidor PostgreSQL 14–18 existente](INSTALL_EXISTING.md)
+- [Instala en un servidor PostgreSQL 14–19 existente](INSTALL_EXISTING.md)
 - Reproduce las [comparativas de la 3.1.0](BENCHMARKS.md#reproduce-with-bench)

@@ -87,7 +87,7 @@ pg_local_cache обслуживал 210k чтений/с против 180k у о
 
 ## Попробуйте {#try-it}
 
-pg_local_cache поддерживает PostgreSQL 14–18 и распространяется по лицензии
+pg_local_cache поддерживает PostgreSQL 14–19 и распространяется по лицензии
 MIT. Установите его из [релизов GitHub](https://github.com/profundium/pg_local_cache/releases)
 (deb и rpm), [PGXN](https://pgxn.org/dist/pg_local_cache/) или репозиториев
 Pigsty, затем выполните [краткое руководство](../docs/QUICKSTART.md).

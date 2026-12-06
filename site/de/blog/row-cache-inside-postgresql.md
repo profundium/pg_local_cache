@@ -92,7 +92,7 @@ Einzelschlüsseltests weit zurück.
 
 ## Ausprobieren {#try-it}
 
-pg_local_cache unterstützt PostgreSQL 14–18 und steht unter der MIT-Lizenz.
+pg_local_cache unterstützt PostgreSQL 14–19 und steht unter der MIT-Lizenz.
 Installieren Sie es über [GitHub Releases](https://github.com/profundium/pg_local_cache/releases)
 (deb und rpm), [PGXN](https://pgxn.org/dist/pg_local_cache/) oder die Pigsty-
 Repositories und folgen Sie anschließend dem [Schnellstart](../docs/QUICKSTART.md).

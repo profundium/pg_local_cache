@@ -78,5 +78,5 @@ docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down
 
 - 连接 [Go、Node.js 或 Python 的 RESP2 客户端](/zh/docs/resp)
 - 追踪[提交前写入失效](/zh/docs/cache-invalidation)
-- [在现有 PostgreSQL 14–18 服务器上安装](/zh/docs/INSTALL_EXISTING)
+- [在现有 PostgreSQL 14–19 服务器上安装](/zh/docs/INSTALL_EXISTING)
 - 复现 [3.1.0 基准对比](/zh/docs/BENCHMARKS#reproduce-with-bench)

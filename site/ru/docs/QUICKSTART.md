@@ -79,5 +79,5 @@ docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down
 
 - Подключите [клиенты RESP2 для Go, Node.js или Python](resp.md).
 - Проследите [инвалидацию записи до коммита](cache-invalidation.md).
-- [Установите на существующий сервер PostgreSQL 14–18](INSTALL_EXISTING.md).
+- [Установите на существующий сервер PostgreSQL 14–19](INSTALL_EXISTING.md).
 - Повторите [сравнение бенчмарков 3.1.0](BENCHMARKS.md#reproduce-with-bench).

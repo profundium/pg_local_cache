@@ -89,7 +89,7 @@ de una sola clave.
 
 ## Pruébalo {#try-it}
 
-pg_local_cache admite PostgreSQL 14–18 y usa la licencia MIT. Instálalo desde
+pg_local_cache admite PostgreSQL 14–19 y usa la licencia MIT. Instálalo desde
 [GitHub Releases](https://github.com/profundium/pg_local_cache/releases) (deb y
 rpm), [PGXN](https://pgxn.org/dist/pg_local_cache/) o los repositorios de Pigsty;
 después sigue la [guía de inicio rápido](../docs/QUICKSTART.md).
