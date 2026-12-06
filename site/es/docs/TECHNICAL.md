@@ -12,7 +12,7 @@ last_modified_at: "2026-12-06"
 
 # Referencia técnica {#pg_local_cache-technical-reference}
 
-Límites internos, dimensionado de la memoria compartida, funciones SQL, comandos RESP2 y GUCs de configuración de `pg_local_cache` 3.1.0. Los pasos de configuración están en [Instalación en PostgreSQL 14–18](INSTALL_EXISTING.md).
+Límites internos, dimensionado de la memoria compartida, funciones SQL, comandos RESP2 y GUCs de configuración de `pg_local_cache` 3.1.0. Los pasos de configuración están en [Instalación en PostgreSQL 14–19](INSTALL_EXISTING.md).
 
 ## Tablas y claves admitidas {#supported-tables-and-keys}
 

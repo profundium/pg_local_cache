@@ -2,17 +2,17 @@
 layout: doc
 lang: fr
 translation_key: INSTALL_EXISTING
-title: Installer pg_local_cache sur PostgreSQL 14–18
-seo_title: Installer pg_local_cache sur PostgreSQL 14–18
+title: Installer pg_local_cache sur PostgreSQL 14–19
+seo_title: Installer pg_local_cache sur PostgreSQL 14–19
 description: "Installez les paquets Debian ou RPM vérifiés, compilez via PGXN ou PGXS, configurez shared_preload_libraries et mTLS, puis initialisez pg_local_cache."
 section: Installation
 permalink: /fr/docs/INSTALL_EXISTING.html
 last_modified_at: "2026-12-06"
 ---
 
-# Installer sur PostgreSQL 14–18 {#install-pg_local_cache-on-an-existing-postgresql-server}
+# Installer sur PostgreSQL 14–19 {#install-pg_local_cache-on-an-existing-postgresql-server}
 
-`pg_local_cache` fonctionne sous Linux avec PostgreSQL 14–18. L'installation requiert les privilèges de superutilisateur de la base, et le chargement du module de mémoire partagée via `shared_preload_libraries` nécessite un redémarrage de PostgreSQL.
+`pg_local_cache` fonctionne sous Linux avec PostgreSQL 14–19. L'installation requiert les privilèges de superutilisateur de la base, et le chargement du module de mémoire partagée via `shared_preload_libraries` nécessite un redémarrage de PostgreSQL.
 
 ## 1. Installer le binaire {#fast-binary-install}
 

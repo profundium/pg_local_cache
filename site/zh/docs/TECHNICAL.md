@@ -11,7 +11,7 @@ last_modified_at: "2026-12-06"
 ---
 # pg_local_cache 技术参考 {#technical-reference}
 
-本文介绍 `pg_local_cache` 3.1.0 的内部限制、共享内存容量规划、SQL 函数、RESP2 命令以及配置 GUC。配置步骤请参阅[在 PostgreSQL 14–18 上安装](/zh/docs/INSTALL_EXISTING)。
+本文介绍 `pg_local_cache` 3.1.0 的内部限制、共享内存容量规划、SQL 函数、RESP2 命令以及配置 GUC。配置步骤请参阅[在 PostgreSQL 14–19 上安装](/zh/docs/INSTALL_EXISTING)。
 
 ## 支持的表与键 {#supported-tables-and-keys}
 

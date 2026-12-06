@@ -83,7 +83,7 @@ was far behind in the single-key tests.
 
 ## Try it {#try-it}
 
-pg_local_cache supports PostgreSQL 14–18 and is MIT-licensed. Install it from
+pg_local_cache supports PostgreSQL 14–19 and is MIT-licensed. Install it from
 the [GitHub releases](https://github.com/profundium/pg_local_cache/releases)
 (deb and rpm), [PGXN](https://pgxn.org/dist/pg_local_cache/) or the Pigsty
 repositories, then follow the [quick start](../docs/QUICKSTART.md).
