@@ -27,7 +27,6 @@ function makeSidebar(prefix: string, labels: {
   quickstart: string
   install: string
   upgrading: string
-  caching: string
   invalidation: string
   technical: string
   resp: string
@@ -47,7 +46,6 @@ function makeSidebar(prefix: string, labels: {
       text: labels.arch,
       collapsed: false,
       items: [
-        { text: labels.caching, link: `${prefix}/docs/postgresql-caching` },
         { text: labels.invalidation, link: `${prefix}/docs/cache-invalidation` },
         { text: labels.technical, link: `${prefix}/docs/TECHNICAL` },
       ],
@@ -153,7 +151,6 @@ export default defineConfig({
           quickstart: 'Quickstart',
           install: 'Install on existing Postgres',
           upgrading: 'Upgrading (3.1.0 & 2.x)',
-          caching: 'Caching paths compared',
           invalidation: 'Cache invalidation',
           technical: 'Technical reference',
           resp: 'RESP2 clients & batching',
@@ -178,7 +175,6 @@ export default defineConfig({
           quickstart: 'Быстрый старт',
           install: 'Установка на существующий Postgres',
           upgrading: 'Обновление (3.1.0 и 2.x)',
-          caching: 'Сравнение путей кэширования',
           invalidation: 'Инвалидация кэша',
           technical: 'Технический справочник',
           resp: 'Клиенты RESP2 и батчи',
@@ -206,7 +202,6 @@ export default defineConfig({
           quickstart: 'Schnellstart',
           install: 'Bestehender Server',
           upgrading: 'Upgrade (3.1.0 & 2.x)',
-          caching: 'Caching-Pfade im Vergleich',
           invalidation: 'Cache-Invalidierung',
           technical: 'Technische Referenz',
           resp: 'RESP2-Clients & Batches',
@@ -232,7 +227,6 @@ export default defineConfig({
           quickstart: 'Inicio rápido',
           install: 'Servidor existente',
           upgrading: 'Actualización (3.1.0 y 2.x)',
-          caching: 'Comparativa de cachés',
           invalidation: 'Invalidación de caché',
           technical: 'Referencia técnica',
           resp: 'Clientes RESP2 y lotes',
@@ -258,7 +252,6 @@ export default defineConfig({
           quickstart: 'Démarrage rapide',
           install: 'Serveur existant',
           upgrading: 'Mise à niveau (3.1.0 & 2.x)',
-          caching: 'Comparaison des caches',
           invalidation: 'Invalidation du cache',
           technical: 'Référence technique',
           resp: 'Clients RESP2 et lots',
@@ -284,7 +277,6 @@ export default defineConfig({
           quickstart: '本地快速试用',
           install: '现有实例安装',
           upgrading: '版本升级 (3.1.0 & 2.x)',
-          caching: '缓存路径对比',
           invalidation: '缓存失效机制',
           technical: '技术参考',
           resp: 'RESP2 客户端与批量读取',

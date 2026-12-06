@@ -88,12 +88,7 @@ const { ui, localizePath } = useLocaleStrings()
       <div class="pglc-container">
         <div class="pglc-band-head">
           <h2>{{ ui.fit.heading }}</h2>
-          <p>
-            {{ ui.fit.lead }}
-            <a :href="withBase(localizePath('/docs/postgresql-caching'))" class="pglc-text-link">
-              {{ ui.fit.compareLink }} →
-            </a>
-          </p>
+          <p>{{ ui.fit.lead }}</p>
         </div>
 
         <div class="pglc-fit-grid">
