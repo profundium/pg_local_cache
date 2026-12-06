@@ -6,6 +6,8 @@ All notable changes to pg_local_cache are documented here. This project follows
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-06
+
 ### Added
 
 - PostgreSQL 19 support in source builds, CI, Docker, and package builds. Existing
