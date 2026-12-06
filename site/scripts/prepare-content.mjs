@@ -55,15 +55,6 @@ const DOCS_META = {
     section: 'Architecture & consistency',
     last_modified_at: '2026-12-06',
   },
-  'postgresql-caching.md': {
-    translation_key: 'postgresql-caching',
-    title: 'PostgreSQL caching paths compared',
-    seo_title: 'PostgreSQL Caching: shared_buffers, Redis, and pg_local_cache',
-    description:
-      'Trace one primary-key lookup and one concurrent update across shared_buffers, Redis cache-aside, materialized views, and pg_local_cache to see where each wins or loses.',
-    section: 'Architecture & consistency',
-    last_modified_at: '2026-12-06',
-  },
   'resp.md': {
     translation_key: 'resp',
     title: 'RESP2 clients and batch lookups',
@@ -85,8 +76,9 @@ const DOCS_META = {
 }
 
 const LEGACY_REDIRECTS = [
-  ['docs/row-cache-vs-shared-buffers.html', 'docs/postgresql-caching'],
-  ['docs/postgresql-redis-cache.html', 'docs/postgresql-caching'],
+  ['docs/row-cache-vs-shared-buffers.html', 'docs/BENCHMARKS'],
+  ['docs/postgresql-redis-cache.html', 'docs/cache-invalidation'],
+  ['docs/postgresql-caching.html', 'docs/cache-invalidation'],
   ['docs/batch-primary-key-lookups.html', 'docs/resp'],
   ['docs/go.html', 'docs/resp#go'],
   ['docs/node-postgres.html', 'docs/resp#nodejs'],

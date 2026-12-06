@@ -28,27 +28,20 @@ When a table is attached with `local_cache.attach_table()`, `pg_local_cache` ins
 
 ## Verify commit and rollback with two sessions
 
-Boot the [local demo](QUICKSTART.md) and read row `42`:
-
-```bash
-export REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789
-redis-cli -2 -p 56379 MGET 'CRUD:pglc_demo.public.items:{"id":42}'
-```
-
-In `psql`, start an update without committing yet:
+Run `MGET` against a running instance (see the [local demo](QUICKSTART.md)) while updating row `42` in `psql`:
 
 ```sql
 BEGIN;
 UPDATE public.items SET revision = revision + 1 WHERE id = 42;
 ```
 
-While the transaction is open, repeating `MGET` returns the prior committed row (`READ COMMITTED`). If you run `ROLLBACK;`, the warm entry stays valid. If you run `COMMIT;`, the pre-commit fence invalidates key `42` and the next `MGET` refills the committed row from PostgreSQL.
+While the transaction is open, `MGET 'CRUD:pglc_demo.public.items:{"id":42}'` keeps returning the prior committed row (`READ COMMITTED`). Running `ROLLBACK;` leaves the warm cache entry intact; running `COMMIT;` invalidates key `42` before visibility so the next `MGET` refills from PostgreSQL.
 
 ## Deliberate bypasses and transaction boundaries
 
 - **Kill switch (`pg_local_cache.enabled = off`)**: Reloaded via `SIGHUP`. Workers bypass shared cache and read directly from PostgreSQL until re-enabled (which bumps the global epoch).
 - **Active dirty fence**: While a keyed, relation, or global fence blocks admission, reads query PostgreSQL directly.
-- **Oversized rows**: Payloads between `16 KiB` (`PGLC_ARENA_MAX_BLOCK`) and `65,536` bytes (`PGLC_RESPONSE_VALUE_MAX`) cannot enter the slab arena; they still return over RESP2 from PostgreSQL without being cached.
+- **Oversized rows**: Payloads between `16 KiB` and `65,536` bytes cannot enter the slab arena; they still return over RESP2 from PostgreSQL without being cached.
 - **Session isolation**: RESP workers run short independent transactions under `pg_local_cache.role`. They never inherit an application session's uncommitted writes, `REPEATABLE READ` snapshot, or `SELECT ... FOR UPDATE` locks — keep those inside ordinary SQL.
 
 Check `local_cache.stats()` (`dirty_marker_fallbacks_total`, `dirty_key_limit_fallbacks`, `invalidations_total`) and `local_cache.health()` to inspect fence activity; see [Metrics and health](TECHNICAL.md#sql-api-metrics-and-health).

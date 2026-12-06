@@ -67,5 +67,5 @@ Stopping Compose discards the `tmpfs` database and leaves the host untouched.
 
 - Connect [Go, Node.js, or Python RESP2 clients](resp.md)
 - Trace [pre-commit write invalidation](cache-invalidation.md)
-- [Install on an existing PostgreSQL 14–18 server](INSTALL_EXISTING.md)
+- [Install on an existing PostgreSQL 14–19 server](INSTALL_EXISTING.md)
 - Reproduce [3.1.0 benchmark comparisons](BENCHMARKS.md#reproduce-with-bench)

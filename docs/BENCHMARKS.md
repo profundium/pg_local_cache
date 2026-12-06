@@ -37,17 +37,13 @@ Two-machine 10 GbE measurements comparing `pg_local_cache` RESP2 `MGET`, Valkey 
 | `INSERT` | `on` | 64 | 65,688 | 63,011 (**-4.1%**) | 39,642 (-39.7%) |
 | `INSERT` | `off` | 32 | 123,679 | 117,868 (**-4.7%**) | 58,168 (-53.0%) |
 | `INSERT` | `off` | 64 | 138,454 | 130,805 (**-5.5%**) | 58,361 (-57.8%) |
-
-*(Interactive explorer available on the [published benchmark page](https://profundium.github.io/pg_local_cache/docs/BENCHMARKS).)*
 <!-- /vp-replace -->
 
 ## Key takeaways from build `c431bcc`
 
-- **Pinned 1-core reads (256 Go/pgx clients, 1-key `MGET`)**: On 1 vCPU pair (2 vCPU), `pg_local_cache` reached **209,696 req/s** (`1.99` server vCPU) vs **180,141 req/s** for the strongest 1-core Valkey setting (`io-threads=1`, `0.85` server vCPU) and **23,200 req/s** for prepared SQL (`2.00` vCPU). At 4 vCPU pairs, both `pg_local_cache` (**360,968 req/s**, `5.24` vCPU) and Valkey `io-threads=8` (**357,161 req/s**, `7.95` vCPU) hit the client/network ceiling.
-- **Unpinned 16-vCPU wide `MGET` (16 and 64 keys)**: Median throughput between `pg_local_cache` and Valkey `io-threads=8` stayed within `-2.15%` to `+1.26%`, with non-overlapping ranges across all four 64-key comparisons (not statistically equivalent; runs were client/network-bound). On `MGET 16` random keys at 256 clients vs Valkey `io-threads=1`, `pg_local_cache` led **116,130 vs 97,489 req/s** (`+19.1%`); on `MGET 64` random keys at 256 clients, `pg_local_cache` had higher tail latency (`43.52` vs `40.37 ms` p99).
-- **Write overhead**: Trigger-tracked writes added **3.6%–8.2%** (`UPDATE`) and **3.7%–5.5%** (`INSERT`) overhead over plain tables. Plain SQL writes paired with `Valkey DEL` dropped throughput by **28.9%–63.7%** (`UPDATE`) and **28.6%–57.8%** (`INSERT`).
-- **Consistency under concurrent writes**: In 30-second mixed workloads and 120-second Uniform stale probes (`82,565` reads/s + `108,580` writes/s), `pg_local_cache` recorded **0 stale entries**, whereas Valkey cache-aside ended the 120s Uniform and Zipf probes with **2** and **1** stale entries. *(Caveat: in the 120s Zipf probe, the `pg_local_cache` reader aborted on a harness startup-equivalence mismatch so `0` reads were recorded; its end-of-run stale scan still ran and found `0` stale entries.)*
-- **1-hour mixed soak**: **251,987,814** `MGET` reads (`69,997/s`, p99 `3.57 ms`) alongside **71,999,993** `UPDATE` transactions (`20,000/s`, p99 `1.13 ms`, `0` errors). Maximum per-worker `RssAnon` growth across 60 samples was **44 kB**.
+- **Wide `MGET` (16 and 64 keys)**: Against Valkey `io-threads=8`, median throughput stayed within `-2.15%` to `+1.26%` across client/network-bound 16-vCPU runs (`64`-key ranges did not overlap statistically). Against single-threaded Valkey (`io-threads=1`), `pg_local_cache` led 16-key random lookups **116,130 vs 97,489 req/s** (`+19.1%`), with higher p99 tail at 64 keys (`43.52` vs `40.37 ms`).
+- **Stale probes (120s, unlimited writers)**: Under concurrent `82,565` reads/s + `108,580` writes/s, `pg_local_cache` ended every run with **0 stale entries**, whereas Valkey cache-aside retained **2** stale rows (Uniform) and **1** (Zipf). *(In the 120s Zipf probe, the `pg_local_cache` reader aborted on a harness startup-equivalence check and recorded `0` reads; its end-of-run scan still verified `0` stale rows.)*
+- **1-hour mixed soak**: **251,987,814** `MGET` reads (`69,997/s`, p99 `3.57 ms`) alongside **71,999,993** `UPDATE` transactions (`20,000/s`, p99 `1.13 ms`, `0` errors), with `<= 44 kB` per-worker `RssAnon` growth across 60 samples.
 
 ## Stand topology and methodology
 
@@ -69,7 +65,7 @@ Raw artifacts:
 
 ## Reproduce with `bench/`
 
-The two-VM scripts live in [bench/README.md](https://github.com/profundium/pg_local_cache/blob/c431bcc4f69d4ecd28f1695548e121e55dfdd2fa/bench/README.md) and drive the [Go/pgx client](https://github.com/profundium/pg_local_cache/tree/c431bcc4f69d4ecd28f1695548e121e55dfdd2fa/examples/go-pgx/).
+The two-VM scripts live in [bench/README.md](https://github.com/profundium/pg_local_cache/blob/master/bench/README.md) and drive the [Go/pgx client](https://github.com/profundium/pg_local_cache/tree/master/examples/go-pgx).
 
 ```bash
 # Pinned 1-vCPU-pair comparison (256 clients, 1-key MGET, 5 repeats)

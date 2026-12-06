@@ -1,6 +1,6 @@
 # Technical reference
 
-Internal limits, shared-memory sizing, SQL functions, RESP2 commands, and configuration GUCs for `pg_local_cache` 3.1.0. Setup steps live in [Install on PostgreSQL 14–18](INSTALL_EXISTING.md).
+Internal limits, shared-memory sizing, SQL functions, RESP2 commands, and configuration GUCs for `pg_local_cache` 3.1.0. Setup steps live in [Install on PostgreSQL 14–19](INSTALL_EXISTING.md).
 
 ## Supported tables and keys
 
@@ -23,7 +23,7 @@ After altering mapped columns or primary keys via DDL, run `SELECT local_cache.r
 <!-- /vp-replace -->
 
 1. **Key canonicalization**: Each RESP `MGET` key (`CRUD:<db>.<schema>.<table>:<json pk>`) is validated and canonicalized before lookup.
-2. **Allocation-free single-key fast path**: Single-key `MGET` lookups on a 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary key scan JSON directly (`pglc_key_scan_json_single`) and serialize RESP replies without per-request heap allocation (`text` requires a `UTF8` database). Multi-key requests, composite/UUID/bounded-varchar keys, and non-fast cache states use the general path.
+2. **Allocation-free single-key fast path**: Single-key `MGET` lookups on a 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary key scan JSON and serialize RESP replies directly from shared memory without per-request heap allocation (`text` requires a `UTF8` database). Multi-key requests, composite/UUID/bounded-varchar keys, and non-fast cache states use the general path.
 3. **Single-flight SPI misses**: Cache misses take a bounded per-key load lease (`singleflight_wait_ms`, default `25 ms`), query PostgreSQL via SPI in a short independent transaction under `pg_local_cache.role`, and publish to shared memory only if the read fence generation still matches.
 
 ### Deferred misses when `AccessShareLock` is busy
@@ -51,8 +51,8 @@ See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write
 At postmaster startup, `pg_local_cache` preallocates all descriptors, hash buckets, dirty markers, and worker/client structures inside `pg_local_cache.memory_budget_mb` (default `384` MiB). Admission failures and evictions never allocate beyond that budget; uncached rows fall back to PostgreSQL.
 
 - **Descriptors vs arena bytes**: `cache_entries` (default `262144`) bounds descriptor structs (`<= 128 B` each), reserving at least half of `memory_budget_mb` for 64 KiB slab pages (block classes `256 B` through `16 KiB`). Negative hits store keys only.
-- **Payload size split**: Rows whose serialized JSON fits within **16 KiB** (`PGLC_ARENA_MAX_BLOCK`) can live in the slab arena; rows between `16 KiB` and **65,536 bytes** (`PGLC_RESPONSE_VALUE_MAX`) bypass shared cache and stream directly from PostgreSQL over RESP.
-- **Partitioning**: `lock_partitions` (default `64`, power of two `16`–`256`) splits locks, open-addressed indexes (`PGLC_INDEX_MAX_PROBES = 64`), dirty markers, and arenas. Small budgets scale partitions down toward 32 descriptors/partition with a 16-partition floor.
+- **Payload size split**: Rows whose serialized JSON fits within **16 KiB** can live in the slab arena; rows between `16 KiB` and **65,536 bytes** bypass shared cache and stream directly from PostgreSQL over RESP.
+- **Partitioning**: `lock_partitions` (default `64`, power of two `16`–`256`) splits locks, open-addressed indexes (`64` max probes), dirty markers, and arenas. Small budgets scale partitions down toward 32 descriptors/partition with a 16-partition floor.
 - **Automatic dirty-marker sizing (`-1`)**: `min(16384, max(1024, floor(cache_entries / 4)))` entries and `min(16, max(1, floor(memory_budget_mb / 25)))` MiB of marker key memory.
 
 ### Configuration settings (GUCs)

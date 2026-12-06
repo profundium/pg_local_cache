@@ -89,7 +89,6 @@ export interface LocaleStrings {
   fit: {
     heading: string
     lead: string
-    compareLink: string
     goodTitle: string
     goodItems: string[]
     skipTitle: string
@@ -238,7 +237,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: 'Know where it wins and where SQL wins',
       lead: 'pg_local_cache caches whole primary-key rows over RESP2. Keep ordinary SQL for everything else.',
-      compareLink: 'Compare shared_buffers, Redis, and pg_local_cache',
       goodTitle: 'Strong fit',
       goodItems: [
         'Repeated single-row or ordered batch lookups by primary key',
@@ -422,7 +420,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: 'Где это даёт выигрыш, а где лучше оставить SQL',
       lead: 'pg_local_cache ускоряет чтение целых строк по первичному ключу через RESP2. Всё остальное остаётся на SQL.',
-      compareLink: 'Сравнить shared_buffers, Redis и pg_local_cache',
       goodTitle: 'Подходит хорошо',
       goodItems: [
         'Частые чтения одиночных строк и батчей по первичному ключу',
@@ -606,7 +603,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: 'Wann es gewinnt — und wann SQL besser bleibt',
       lead: 'pg_local_cache beschleunigt ganze Primärschlüssel-Zeilen über RESP2. Alles andere bleibt reguläres SQL.',
-      compareLink: 'shared_buffers, Redis und pg_local_cache vergleichen',
       goodTitle: 'Geeignet für',
       goodItems: [
         'Häufige Einzel- oder Batch-Abfragen per Primärschlüssel',
@@ -790,7 +786,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: 'Cuándo conviene y cuándo mantener SQL',
       lead: 'pg_local_cache acelera filas completas por clave primaria vía RESP2. Todo lo demás sigue en SQL.',
-      compareLink: 'Comparar shared_buffers, Redis y pg_local_cache',
       goodTitle: 'Encaja bien',
       goodItems: [
         'Lecturas frecuentes por clave primaria o lotes ordenados',
@@ -974,7 +969,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: 'Où il excelle — et où garder SQL',
       lead: 'pg_local_cache sert des lignes entières par clé primaire en RESP2. Tout le reste reste du SQL ordinaire.',
-      compareLink: 'Comparer shared_buffers, Redis et pg_local_cache',
       goodTitle: 'Adapté pour',
       goodItems: [
         'Lectures répétées par clé primaire ou par lots ordonnés',
@@ -1158,7 +1152,6 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     fit: {
       heading: '适用边界与选型建议',
       lead: 'pg_local_cache 专注于通过 RESP2 加速整行主键读取；其余场景请继续使用标准 SQL。',
-      compareLink: '对比 shared_buffers、Redis 与 pg_local_cache',
       goodTitle: '适合的场景',
       goodItems: [
         '按主键高频读取单行或保序批量查询整行',

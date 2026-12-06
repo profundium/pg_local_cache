@@ -8,6 +8,5 @@ Dockerfile export-ignore
 compose.yaml export-ignore
 .dockerignore export-ignore
 tests/browser/ export-ignore
-PRODUCT.md export-ignore
 debian/ export-ignore
 rpm/ export-ignore
