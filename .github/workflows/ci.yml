@@ -13,11 +13,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/pages.yml"
       - ".github/workflows/examples.yml"
-      - "scripts/check_site.py"
       - "scripts/benchmark_report.py"
-      - "tests/pages_contract_test.py"
-      - "tests/browser/**"
-      - "tests/*docs_smoke.py"
   pull_request:
     paths-ignore:
       - "docs/**"
@@ -29,11 +25,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/pages.yml"
       - ".github/workflows/examples.yml"
-      - "scripts/check_site.py"
       - "scripts/benchmark_report.py"
-      - "tests/pages_contract_test.py"
-      - "tests/browser/**"
-      - "tests/*docs_smoke.py"
   workflow_call:
   workflow_dispatch:
 

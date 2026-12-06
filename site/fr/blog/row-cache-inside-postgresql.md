@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: fr
 translation_key: blog-row-cache-inside-postgresql
 title: "Cache-aside sans course : le cache de lignes dans PostgreSQL à l’épreuve des mesures"
 description: pg_local_cache 3.1.0 garde les lignes fréquentes en mémoire partagée PostgreSQL et les sert via RESP. Comparaison avec Valkey et SQL préparé, sans lignes obsolètes.
-permalink: /fr/blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance

@@ -1,9 +1,7 @@
-# pg_local_cache website
+# pg_local_cache documentation site
 
-Static Jekyll documentation for the 2.0 SQL mget API, local demo, and benchmarks.
+Static VitePress documentation for `pg_local_cache` 3.1.0 (authenticated RESP2 `MGET` API, pre-commit write fencing, local demo, engineering notes, and benchmarks).
 
-Blue and lime palette, large typography, self-hosted assets. Diagrams show read
-paths and transaction behavior. Motion is short and optional.
+Ivory & Lacquer (light default) paired with Lacquer & Ivory (dark mode), vermilion accent (`#d94826` / `#e55635`), `Onest` + `Source Serif 4` italic + `JetBrains Mono`, self-contained SVG diagrams, and six-locale support (`en`, `ru`, `de`, `es`, `fr`, `zh`).
 
-Pages must work without JavaScript, on narrow screens, with keyboard navigation,
-in dark mode, and with reduced motion.
+Pages work without JavaScript for core reading, on narrow mobile screens, with keyboard navigation, in light and dark modes, and with reduced motion.

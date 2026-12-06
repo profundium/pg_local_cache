@@ -1,0 +1,431 @@
+:root {
+  --vp-font-family-base: "Onest", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vp-font-family-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --pglc-font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+
+  /* Ivory & Lacquer (Light default) */
+  --vp-c-bg: #f8f6f2;
+  --vp-c-bg-alt: #f1eee8;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #f1eee8;
+
+  --vp-c-border: #e2ddd3;
+  --vp-c-divider: #e7e2d9;
+  --vp-c-gutter: #e7e2d9;
+
+  --vp-c-text-1: #141312;
+  --vp-c-text-2: #5c5852;
+  --vp-c-text-3: #837d74;
+
+  --vp-c-brand-1: #d94826;
+  --vp-c-brand-2: #bf3b1c;
+  --vp-c-brand-3: #e55635;
+  --vp-c-brand-soft: rgba(217, 72, 38, 0.1);
+
+  --pglc-surface: #ffffff;
+  --pglc-surface-muted: #f3efe8;
+  --pglc-lacquer: #161514;
+  --pglc-lacquer-bar: #1e1c1a;
+  --pglc-lacquer-border: #2c2926;
+  --pglc-lacquer-text: #f4f1ea;
+  --pglc-lacquer-muted: #9b958c;
+
+  --pglc-hit: #157f5c;
+  --pglc-hit-soft: rgba(21, 127, 92, 0.1);
+  --pglc-fence: #c26a0a;
+  --pglc-fence-soft: rgba(194, 106, 10, 0.1);
+  --pglc-dot-color: rgba(20, 19, 18, 0.11);
+  --pglc-shadow-card: 0 24px 56px -18px rgba(20, 19, 18, 0.22), 0 8px 20px -8px rgba(20, 19, 18, 0.12);
+  --pglc-shadow-soft: 0 8px 24px -10px rgba(20, 19, 18, 0.08);
+
+  --vp-code-block-bg: #161514;
+  --vp-code-block-color: #f4f1ea;
+  --vp-code-tab-bg: #1f1d1b;
+  --vp-code-tab-text-color: #9b958c;
+  --vp-code-tab-hover-text-color: #f4f1ea;
+  --vp-code-tab-active-text-color: #f8f6f2;
+  --vp-code-tab-active-bar-color: #d94826;
+  --vp-code-copy-code-bg: #262320;
+  --vp-code-copy-code-hover-bg: #312d29;
+  --vp-code-lang-color: #8f8980;
+  --vp-code-line-highlight-color: rgba(248, 246, 242, 0.06);
+
+  --vp-nav-height: 64px;
+}
+
+html.dark {
+  /* Lacquer & Ivory (Dark counterpart derived from 09) */
+  --vp-c-bg: #141311;
+  --vp-c-bg-alt: #191715;
+  --vp-c-bg-elv: #1e1c19;
+  --vp-c-bg-soft: #1c1a17;
+
+  --vp-c-border: #2c2925;
+  --vp-c-divider: #262320;
+  --vp-c-gutter: #262320;
+
+  --vp-c-text-1: #f4f1ea;
+  --vp-c-text-2: #aba499;
+  --vp-c-text-3: #7d776e;
+
+  --vp-c-brand-1: #e55635;
+  --vp-c-brand-2: #f26847;
+  --vp-c-brand-3: #d94826;
+  --vp-c-brand-soft: rgba(229, 86, 53, 0.14);
+
+  --pglc-surface: #1b1917;
+  --pglc-surface-muted: #201e1b;
+  --pglc-lacquer: #0d0c0b;
+  --pglc-lacquer-bar: #141210;
+  --pglc-lacquer-border: #2c2824;
+  --pglc-lacquer-text: #f4f1ea;
+  --pglc-lacquer-muted: #938c82;
+
+  --pglc-hit: #2db884;
+  --pglc-hit-soft: rgba(45, 184, 132, 0.14);
+  --pglc-fence: #e59a38;
+  --pglc-fence-soft: rgba(229, 154, 56, 0.14);
+  --pglc-dot-color: rgba(244, 241, 234, 0.08);
+  --pglc-shadow-card: 0 26px 64px -18px rgba(0, 0, 0, 0.65), 0 8px 20px -8px rgba(0, 0, 0, 0.45);
+  --pglc-shadow-soft: 0 10px 28px -10px rgba(0, 0, 0, 0.45);
+
+  --vp-code-block-bg: #0d0c0b;
+  --vp-code-block-color: #f4f1ea;
+  --vp-code-tab-bg: #161412;
+  --vp-code-tab-text-color: #8e887f;
+  --vp-code-tab-hover-text-color: #f4f1ea;
+  --vp-code-tab-active-text-color: #f4f1ea;
+  --vp-code-tab-active-bar-color: #e55635;
+  --vp-code-copy-code-bg: #1e1c19;
+  --vp-code-copy-code-hover-bg: #292622;
+  --vp-code-lang-color: #7d776e;
+  --vp-code-line-highlight-color: rgba(244, 241, 234, 0.05);
+}
+
+/* Browser surfaces */
+::selection {
+  background-color: var(--vp-c-brand-soft);
+  color: var(--vp-c-text-1);
+}
+
+*:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+
+html {
+  scroll-behavior: smooth;
+  scrollbar-color: rgba(131, 125, 116, 0.35) transparent;
+}
+
+body {
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Whisper-quiet navbar */
+html body .VPNavBar {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  background-color: color-mix(in srgb, var(--vp-c-bg) 86%, transparent);
+  border-bottom: 1px solid transparent;
+  transition: border-color 180ms ease;
+}
+
+html body .VPNavBar:not(.top) {
+  border-bottom-color: var(--vp-c-divider);
+}
+
+html body .VPNavBar.has-sidebar .content {
+  border-bottom-color: var(--vp-c-divider);
+}
+
+.VPNavBarTitle .title {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-size: 15.5px;
+}
+
+.VPNavBarTitle .logo {
+  height: 26px;
+  width: 26px;
+}
+
+html body .DocSearch-Button {
+  background-color: var(--vp-c-bg-alt);
+  border: 1px solid var(--vp-c-border);
+  border-radius: 999px;
+  height: 34px;
+  padding: 0 12px;
+}
+
+html body .DocSearch-Button:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+/* Sidebar */
+html body .VPSidebar {
+  background-color: var(--vp-c-bg);
+  border-right: 1px solid var(--vp-c-divider);
+}
+
+.VPSidebarItem.level-0 .text {
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+  color: var(--vp-c-text-1);
+}
+
+.VPSidebarItem.level-1 .link {
+  padding: 4px 0;
+}
+
+.VPSidebarItem.level-1 .text {
+  font-size: 13.5px;
+}
+
+html body .VPSidebarItem.is-active > .item > .link > .text {
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+
+/* Reading column */
+.vp-doc {
+  font-size: 15.5px;
+  line-height: 1.74;
+  max-width: 72ch;
+}
+
+.vp-doc h1 {
+  font-size: 2.15rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.18;
+  margin-top: 8px;
+  margin-bottom: 18px;
+}
+
+.vp-doc h2 {
+  font-size: 1.38rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 26px;
+  margin-top: 42px;
+  margin-bottom: 14px;
+}
+
+.vp-doc h3 {
+  font-size: 1.08rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 26px;
+  margin-bottom: 10px;
+}
+
+.vp-doc a {
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.vp-doc code:not(pre code) {
+  font-size: 0.875em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background-color: var(--vp-c-bg-alt);
+  border: 1px solid var(--vp-c-divider);
+  color: var(--vp-c-text-1);
+}
+
+/* Shiki / Code blocks inside docs — always dark lacquer for clean contrast */
+.vp-doc div[class*="language-"] {
+  border-radius: 12px;
+  border: 1px solid var(--pglc-lacquer-border);
+  background-color: var(--pglc-lacquer);
+  margin: 18px 0;
+}
+
+.vp-doc div[class*="language-"] pre {
+  background-color: transparent !important;
+}
+
+.vp-doc .vp-code-group .tabs {
+  background-color: var(--pglc-lacquer-bar);
+  border-bottom: 1px solid var(--pglc-lacquer-border);
+  border-radius: 12px 12px 0 0;
+}
+
+.vp-doc .vp-code-group div[class*="language-"] {
+  margin-top: 0;
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+}
+
+/* Tables */
+.vp-doc table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  margin: 22px 0;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.vp-doc th {
+  background-color: var(--vp-c-bg-alt);
+  color: var(--vp-c-text-1);
+  font-weight: 600;
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--vp-c-border);
+}
+
+.vp-doc td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--vp-c-divider);
+  color: var(--vp-c-text-2);
+}
+
+.vp-doc tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Flat full-border callouts (no left accent bar) */
+.vp-doc .custom-block {
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-border);
+  background-color: var(--pglc-surface);
+  padding: 14px 18px;
+  margin: 20px 0;
+}
+
+.vp-doc .custom-block.tip {
+  border-color: color-mix(in srgb, var(--pglc-hit) 36%, var(--vp-c-border));
+  background-color: color-mix(in srgb, var(--pglc-hit) 5%, var(--pglc-surface));
+}
+
+.vp-doc .custom-block.warning {
+  border-color: color-mix(in srgb, var(--pglc-fence) 42%, var(--vp-c-border));
+  background-color: color-mix(in srgb, var(--pglc-fence) 6%, var(--pglc-surface));
+}
+
+.vp-doc .custom-block.danger {
+  border-color: color-mix(in srgb, var(--vp-c-brand-1) 42%, var(--vp-c-border));
+  background-color: color-mix(in srgb, var(--vp-c-brand-1) 6%, var(--pglc-surface));
+}
+
+/* Pager cards */
+.VPDocFooter .pager-link {
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-border);
+  background-color: var(--pglc-surface);
+  transition: border-color 150ms ease;
+}
+
+.VPDocFooter .pager-link:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+/* Diagram frame shared by ReadWriteTraceDiagram & SlabArenaDiagram */
+.pglc-diagram-card {
+  margin: 24px 0;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 14px;
+  background-color: var(--pglc-surface);
+  overflow: hidden;
+  box-shadow: var(--pglc-shadow-soft);
+}
+
+.pglc-diagram-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--vp-c-divider);
+  background-color: var(--vp-c-bg-alt);
+  flex-wrap: wrap;
+}
+
+.pglc-diagram-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+}
+
+.pglc-diagram-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background-color: var(--vp-c-bg);
+  border: 1px solid var(--vp-c-border);
+}
+
+.pglc-diagram-tab {
+  border: 0;
+  background: transparent;
+  color: var(--vp-c-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.pglc-diagram-tab.is-active {
+  background-color: var(--vp-c-text-1);
+  color: var(--vp-c-bg);
+}
+
+.pglc-diagram-stage {
+  padding: 20px 18px 14px;
+  overflow-x: auto;
+}
+
+.pglc-diagram-stage svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 600px;
+}
+
+.pglc-diagram-caption {
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--vp-c-divider);
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+}
+
+@media (max-width: 640px) {
+  .vp-doc {
+    font-size: 15px;
+  }
+
+  .vp-doc h1 {
+    font-size: 1.75rem;
+  }
+
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,26 +1,155 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
-<title id="title">pg_local_cache architecture</title>
-<desc id="desc">RESP clients send MGET through background workers to a bounded shared-memory cache. Misses read PostgreSQL tables. Ordinary SQL writers activate row and statement triggers that publish invalidation fences before commit.</desc>
-<style>
-:root{color-scheme:light dark;--bg:#f8fafc;--panel:#fff;--ink:#17212b;--muted:#526170;--line:#526b80;--blue:#dceefe;--green:#e2f4e8;--amber:#fff0cf;--stroke:#52738e}
-*{font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.bg{fill:var(--bg)}.box{fill:var(--panel);stroke:var(--stroke);stroke-width:2.5;rx:18}.app{fill:var(--blue)}.cache{fill:var(--green)}.write{fill:var(--amber)}
-.title{fill:var(--ink);font-size:25px;font-weight:700;text-anchor:middle}.body{fill:var(--muted);font-size:19px;text-anchor:middle}.label{fill:var(--ink);font-size:17px;font-weight:600;text-anchor:middle}
-.arrow{fill:none;stroke:var(--line);stroke-width:3;marker-end:url(#arrow)}.bi{fill:none;stroke:var(--line);stroke-width:3;marker-start:url(#arrow);marker-end:url(#arrow)}
-@media(prefers-color-scheme:dark){:root{--bg:#101820;--panel:#17232d;--ink:#eef4f8;--muted:#c0ccd5;--line:#90a9bc;--blue:#18384e;--green:#1c4034;--amber:#4a3820;--stroke:#7899b1}}
-</style>
-<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--line)"/></marker></defs>
-<rect class="bg" width="1200" height="650"/>
-<text class="title" x="600" y="52">Read path and write invalidation</text>
-<rect class="box app" x="45" y="122" width="215" height="142"/><text class="title" x="152" y="166">Application</text><text class="body" x="152" y="202">Redis client</text><text class="body" x="152" y="231">RESP2 MGET</text>
-<rect class="box" x="330" y="122" width="260" height="142"/><text class="title" x="460" y="166">RESP listener</text><text class="body" x="460" y="211">PostgreSQL workers</text>
-<rect class="box cache" x="668" y="122" width="230" height="142"/><text class="title" x="783" y="166">Bounded cache</text><text class="body" x="783" y="202">PostgreSQL shared</text><text class="body" x="783" y="231">memory</text>
-<rect class="box" x="976" y="122" width="190" height="142"/><text class="title" x="1071" y="166">PostgreSQL</text><text class="body" x="1071" y="202">source tables</text>
-<path class="arrow" d="M260 193H322"/><text class="label" x="291" y="105">MGET</text><path class="bi" d="M600 193H660"/><text class="label" x="625" y="105">lookup / fill</text><path class="bi" d="M908 193H968"/><text class="label" x="933" y="105">miss / row</text>
-<rect class="box app" x="45" y="420" width="245" height="142"/><text class="title" x="167" y="465">SQL writer</text><text class="body" x="167" y="502">ordinary PostgreSQL</text><text class="body" x="167" y="531">session</text>
-<rect class="box write" x="354" y="420" width="250" height="142"/><text class="title" x="479" y="465">Table triggers</text><text class="body" x="479" y="495">row + statement</text><text class="body" x="479" y="519">UPDATE / DELETE</text><text class="body" x="479" y="544">INSERT</text>
-<rect class="box write" x="672" y="420" width="230" height="142"/><text class="title" x="787" y="465">Invalidation</text><text class="body" x="787" y="502">transaction fences</text><text class="body" x="787" y="531">published pre-commit</text>
-<path class="arrow" d="M290 491H346"/><text class="label" x="318" y="474">write</text><path class="arrow" d="M604 491H664"/><text class="label" x="634" y="474">dirty key</text><path class="arrow" d="M787 420V284"/><text class="label" x="820" y="344">invalidate</text>
-<text class="body" x="1067" y="464">PostgreSQL remains</text><text class="body" x="1067" y="493">source of truth</text>
-<text class="body" x="600" y="617">Only eligible whole-row primary-key reads use the cache.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-labelledby="arch-light-title arch-light-desc">
+  <title id="arch-light-title">pg_local_cache 3.1.0 architecture</title>
+  <desc id="arch-light-desc">RESP2 readers send MGET through epoll background workers to a partitioned shared-memory cache. Misses acquire a single-flight lease and query PostgreSQL. Ordinary SQL writes fire ALWAYS triggers and publish pre-commit fences before visibility.</desc>
+  <defs>
+    <pattern id="arch-light-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#D4CEC4" fill-opacity="0.45"/>
+    </pattern>
+    <filter id="arch-light-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.05"/>
+    </filter>
+    <marker id="arch-light-arr-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#7E776D" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arch-light-arr-hit" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#157F5C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arch-light-arr-fence" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#D94826" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arch-light-arr-ochre" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#B86209" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .arch-light-sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .arch-light-mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="1200" height="640" rx="20" fill="#F8F6F2"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="638.5" rx="19.5" fill="url(#arch-light-dots)" stroke="#E0DAD0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(36, 28)">
+    <rect x="0" y="2" width="18" height="4" rx="1.5" fill="#141311"/>
+    <rect x="21" y="2" width="7" height="4" rx="1.5" fill="#D94826"/>
+    <rect x="0" y="9" width="28" height="4" rx="1.5" fill="#141311" fill-opacity="0.55"/>
+    <rect x="0" y="16" width="19" height="4" rx="1.5" fill="#141311" fill-opacity="0.28"/>
+    <rect x="22" y="16" width="6" height="4" rx="1.5" fill="none" stroke="#D94826" stroke-width="1.3"/>
+    <text x="42" y="11" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.08em" class="arch-light-mono">PG_LOCAL_CACHE · 3.1.0 ARCHITECTURE</text>
+    <text x="42" y="33" fill="#141311" font-size="20" font-weight="700" letter-spacing="-0.02em" class="arch-light-sans">RESP2 read path and pre-commit write invalidation</text>
+  </g>
+  <g transform="translate(1014.8, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#D94826" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="arch-light-sans">Pre-commit fence</text>
+  </g>
+  <g transform="translate(871.2, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#7E776D" stroke-width="2.2" stroke-dasharray="4 3" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="arch-light-sans">SPI miss fill</text>
+  </g>
+  <g transform="translate(670.0, 38)">
+    <line x1="0" y1="8" x2="18" y2="8" stroke="#157F5C" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="24" y="12" fill="#645E56" font-size="12" font-weight="500" class="arch-light-sans">Cache hit / fast path</text>
+  </g>
+  <line x1="36" y1="84" x2="1164" y2="84" stroke="#E0DAD0" stroke-width="1"/>
+
+  <text x="48" y="116" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.09em" class="arch-light-mono">READ PATH · AUTHENTICATED RESP2 MGET</text>
+  <text x="48" y="368" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.09em" class="arch-light-mono">WRITE PATH · SQL TRANSACTION BOUNDARY</text>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="48" y="132" width="212" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <rect x="48" y="132" width="212" height="4" rx="2" fill="#141311" fill-opacity="0.18"/>
+    <text x="68" y="166" fill="#141311" font-size="17" font-weight="700" class="arch-light-sans">Application</text>
+    <text x="68" y="191" fill="#645E56" font-size="13.5" class="arch-light-sans">Redis / Valkey client</text>
+    <text x="68" y="213" fill="#645E56" font-size="13.5" class="arch-light-sans">TCP, TLS / mTLS, Unix</text>
+    <rect x="64" y="232" width="180" height="30" rx="7" fill="#F2EEE7"/>
+    <text x="154" y="251" text-anchor="middle" fill="#141311" font-size="12" font-weight="600" class="arch-light-mono">MGET pk1 pk2 ...</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="328" y="132" width="224" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="348" y="166" fill="#141311" font-size="17" font-weight="700" class="arch-light-sans">RESP Workers</text>
+    <text x="348" y="191" fill="#645E56" font-size="13.5" class="arch-light-sans">Non-blocking PG workers</text>
+    <text x="348" y="213" fill="#645E56" font-size="13.5" class="arch-light-sans">Up to 4,096 slots/worker</text>
+    <rect x="344" y="232" width="192" height="30" rx="7" fill="#F2EEE7"/>
+    <text x="440" y="251" text-anchor="middle" fill="#157F5C" font-size="12" font-weight="600" class="arch-light-mono">1-key no-alloc fast path</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="622" y="120" width="268" height="172" rx="16" fill="#161514" stroke="#2E2B27" stroke-width="1.6"/>
+    <rect x="642" y="120" width="228" height="3.5" rx="1.75" fill="#D94826"/>
+    <text x="646" y="156" fill="#F8F6F2" font-size="18" font-weight="700" class="arch-light-sans">Shared Memory Cache</text>
+    <text x="646" y="182" fill="#B8B1A6" font-size="13.5" class="arch-light-sans">64 independent LWLock shards</text>
+    <text x="646" y="205" fill="#B8B1A6" font-size="13.5" class="arch-light-sans">64 KiB slabs (256 B–16 KiB)</text>
+    <rect x="644" y="224" width="224" height="46" rx="9" fill="#35312C"/>
+    <text x="756" y="244" text-anchor="middle" fill="#F8F6F2" font-size="12" font-weight="600" class="arch-light-mono">CRC32C · TupleDesc check</text>
+    <text x="756" y="261" text-anchor="middle" fill="#D94826" font-size="11.5" font-weight="600" class="arch-light-mono">memory_budget_mb = 384 MiB</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="954" y="132" width="202" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="974" y="166" fill="#141311" font-size="17" font-weight="700" class="arch-light-sans">PostgreSQL</text>
+    <text x="974" y="191" fill="#645E56" font-size="13.5" class="arch-light-sans">Mapped source tables</text>
+    <text x="974" y="213" fill="#645E56" font-size="13.5" class="arch-light-sans">Short SPI read tx</text>
+    <rect x="970" y="232" width="170" height="30" rx="7" fill="#FDF1E2"/>
+    <text x="1055" y="251" text-anchor="middle" fill="#B86209" font-size="11.5" font-weight="600" class="arch-light-mono">&gt;16 KiB bypasses slab</text>
+  </g>
+  <path d="M260 206 H320" fill="none" stroke="#157F5C" stroke-width="2.4" marker-end="url(#arch-light-arr-hit)"/>
+  <rect x="267" y="173" width="54" height="22" rx="11.0" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.25"/>
+  <text x="294.0" y="188.0" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">MGET</text>
+
+  <path d="M558 206 H614" fill="none" stroke="#157F5C" stroke-width="2.4" marker-start="url(#arch-light-arr-hit)" marker-end="url(#arch-light-arr-hit)"/>
+  <rect x="554" y="173" width="66" height="22" rx="11.0" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.25"/>
+  <text x="587.0" y="188.0" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">HIT/FILL</text>
+
+  <path d="M896 206 H946" fill="none" stroke="#7E776D" stroke-width="2.2" stroke-dasharray="6 4" marker-start="url(#arch-light-arr-ink)" marker-end="url(#arch-light-arr-ink)"/>
+  <rect x="893" y="173" width="58" height="22" rx="11.0" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.25" stroke-dasharray="3 2"/>
+  <text x="922.0" y="188.0" text-anchor="middle" fill="#645E56" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">SPI MISS</text>
+
+  <line x1="48" y1="336" x2="720" y2="336" stroke="#E0DAD0" stroke-width="1" stroke-dasharray="3 4"/>
+  <line x1="792" y1="336" x2="1152" y2="336" stroke="#E0DAD0" stroke-width="1" stroke-dasharray="3 4"/>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="48" y="388" width="212" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="68" y="422" fill="#141311" font-size="17" font-weight="700" class="arch-light-sans">SQL Writer</text>
+    <text x="68" y="447" fill="#645E56" font-size="13.5" class="arch-light-sans">Ordinary SQL session</text>
+    <text x="68" y="469" fill="#645E56" font-size="13.5" class="arch-light-sans">Zero app cache logic</text>
+    <rect x="64" y="488" width="180" height="30" rx="7" fill="#F2EEE7"/>
+    <text x="154" y="507" text-anchor="middle" fill="#141311" font-size="12" font-weight="600" class="arch-light-mono">INSERT / UPDATE / DEL</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="328" y="388" width="224" height="148" rx="14" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.5"/>
+    <text x="348" y="422" fill="#141311" font-size="17" font-weight="700" class="arch-light-sans">ALWAYS Triggers</text>
+    <text x="348" y="447" fill="#645E56" font-size="13.5" class="arch-light-sans">Row + TRUNCATE triggers</text>
+    <text x="348" y="469" fill="#645E56" font-size="13.5" class="arch-light-sans">Tx-local key dedup</text>
+    <rect x="344" y="488" width="192" height="30" rx="7" fill="#F2EEE7"/>
+    <text x="440" y="507" text-anchor="middle" fill="#B86209" font-size="12" font-weight="600" class="arch-light-mono">records dirty PKs in tx</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="622" y="388" width="268" height="148" rx="14" fill="#FCECE7" stroke="#D94826" stroke-width="1.75"/>
+    <text x="644" y="422" fill="#D94826" font-size="17" font-weight="700" class="arch-light-sans">Pre-Commit Fence</text>
+    <text x="644" y="447" fill="#141311" font-size="13.5" class="arch-light-sans">RegisterXactCallback</text>
+    <text x="644" y="469" fill="#141311" font-size="13.5" class="arch-light-sans">Fires before visibility</text>
+    <rect x="642" y="488" width="228" height="30" rx="7" fill="#FFFFFF"/>
+    <text x="756" y="507" text-anchor="middle" fill="#D94826" font-size="12" font-weight="600" class="arch-light-mono">evicts slot + bumps shard gen</text>
+  </g>
+  <g filter="url(#arch-light-shadow)">
+    <rect x="954" y="388" width="202" height="148" rx="14" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <text x="974" y="422" fill="#157F5C" font-size="17" font-weight="700" class="arch-light-sans">On ROLLBACK</text>
+    <text x="974" y="447" fill="#141311" font-size="13.5" class="arch-light-sans">Tx-local buffer cleared</text>
+    <text x="974" y="469" fill="#141311" font-size="13.5" class="arch-light-sans">No invalidation fired</text>
+    <rect x="970" y="488" width="170" height="30" rx="7" fill="#FFFFFF"/>
+    <text x="1055" y="507" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" class="arch-light-mono">prior row stays valid</text>
+  </g>
+  <path d="M260 462 H320" fill="none" stroke="#7E776D" stroke-width="2.2" marker-end="url(#arch-light-arr-ink)"/>
+  <rect x="268" y="430" width="50" height="22" rx="11.0" fill="#FFFFFF" stroke="#DAD3C8" stroke-width="1.25"/>
+  <text x="293.0" y="445.0" text-anchor="middle" fill="#141311" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">WRITE</text>
+
+  <path d="M552 462 H614" fill="none" stroke="#D94826" stroke-width="2.4" marker-end="url(#arch-light-arr-fence)"/>
+  <rect x="554" y="430" width="62" height="22" rx="11.0" fill="#FCECE7" stroke="#D94826" stroke-width="1.25"/>
+  <text x="585.0" y="445.0" text-anchor="middle" fill="#D94826" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">COMMIT</text>
+
+  <path d="M440 536 V566 H1056 V542" fill="none" stroke="#157F5C" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arch-light-arr-hit)"/>
+  <rect x="690" y="555" width="132" height="22" rx="11.0" fill="#E5F3ED" stroke="#157F5C" stroke-width="1.25" stroke-dasharray="3 2"/>
+  <text x="756.0" y="570.0" text-anchor="middle" fill="#157F5C" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">ROLLBACK / ABORT</text>
+
+  <path d="M756 388 V299" fill="none" stroke="#D94826" stroke-width="2.6" marker-end="url(#arch-light-arr-fence)"/>
+  <rect x="692" y="326" width="128" height="24" rx="12.0" fill="#D94826" stroke="#D94826" stroke-width="1.25"/>
+  <text x="756.0" y="342.0" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="600" letter-spacing="0.03em" class="arch-light-mono">EVICT &amp; FENCE GEN</text>
+
+  <text x="48" y="608" fill="#645E56" font-size="12.5" class="arch-light-sans">Deferred locked misses park only the waiting client queue; other clients on the same RESP worker keep running.</text>
 </svg>

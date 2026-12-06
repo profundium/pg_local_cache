@@ -1,15 +1,19 @@
 ---
-layout: blog
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: es
 translation_key: blog
-title: "Blog sobre caché de PostgreSQL | pg_local_cache"
-description: Artículos prácticos sobre caché de filas de PostgreSQL, invalidación de caché, lecturas por lotes de claves primarias y pruebas de rendimiento reproducibles, con ejemplos y guías técnicas.
+title: "Notas de ingeniería | pg_local_cache"
+description: Análisis en profundidad sobre carreras de llenado tardío en cache-aside, búsquedas por lotes de claves primarias y medición reproducible de cachés de filas de PostgreSQL.
+last_modified_at: "2026-12-06"
 permalink: /es/blog/
-last_modified_at: "2026-09-22"
 ---
 
-# Caché de PostgreSQL en la práctica
+# Notas de ingeniería {#engineering-notes}
 
-Empieza por el trabajo que repite una solicitud. Estos artículos conectan el recorrido de lectura de PostgreSQL con las decisiones de la aplicación: qué medir, cómo se publican los datos obsoletos y qué debe conservar una respuesta por lotes.
+Notas sobre la corrección de la caché, la semántica de las respuestas por lotes y cómo medir la ruta de lectura de PostgreSQL sin engañarse.
 
-¿Nuevo en la extensión? Ejecuta la [demo local](../docs/QUICKSTART.md) y después usa la [guía para decidir la caché](../docs/postgresql-caching.md) para elegir un recorrido de lectura.
+<BlogIndex />

@@ -1,37 +1,32 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: en
 translation_key: blog-ordered-batch-reads
-title: "Batch PostgreSQL reads without losing order or missing keys"
-description: Replace N+1 primary-key queries while preserving duplicate IDs, input order, NULL positions and missing rows. Compare ANY, WITH ORDINALITY and RESP MGET.
-permalink: /blog/ordered-batch-reads/
+title: "Preserving order and duplicates in batch row reads"
+description: Why SQL WHERE id = ANY($1) scrambles batch positions, how WITH ORDINALITY restores them in SQL, and what RESP2 MGET guarantees.
 date: "2026-09-22"
-last_modified_at: "2026-10-04"
+last_modified_at: "2026-12-06"
 topic: application
 ---
 
-# Batch reads need a result contract {#batch-reads-need-a-result-contract}
+# Preserving order and duplicates in batch row reads {#batch-reads-need-a-result-contract}
 
-Replacing a loop of primary-key queries with one `ANY` query removes round
-trips. It can also change the response shape. A caller might ask for
-`[42, 7, 42, NULL, -1]` and expect five result positions. SQL set semantics do
-not promise that alignment.
+Replacing an N+1 loop of primary-key queries with `WHERE id = ANY($1::bigint[])` cuts round-trips—but quietly breaks callers that expect a 1-to-1 positional array.
 
-> **2026-10-04 release note:** The 2.x SQL row-cache API local_cache.mget(regclass, anyarray) was removed in 3.0.0; use RESP MGET for current whole-row reads.
+## Why SQL sets break positional callers {#set-versus-list}
 
-## A set of rows is not a list of answers {#set-versus-list}
+Given input IDs `[42, 7, 42, NULL, -1]`, a caller like GraphQL `DataLoader` expects **five** answers in that exact order. `WHERE id = ANY($1)` returns at most two rows (`7` and `42`):
+- Duplicate key `42` collapses to one row.
+- Absent key `-1` and `NULL` disappear silently.
+- Output order follows the index or heap scan, not the input array (and `ORDER BY id` sorts by value, not request order).
 
-With `WHERE id = ANY($1::bigint[])`, a duplicate ID normally matches its table
-row once. A missing ID contributes no row. An input `NULL` does not match a
-non-null primary key, and the result has no guaranteed input order. Adding
-`ORDER BY id` sorts by key; it still does not reproduce the requested positions.
+## Option 1: Keep positional alignment inside SQL {#explicit-positions}
 
-If consumers need a set, that is fine. If they need a result for every input,
-make the positions part of the query or restore them in the application.
-
-## Keep positions explicit in SQL {#explicit-positions}
-
-Start the [local demo](../docs/QUICKSTART.md) and run this in its `psql` session:
+If you need SQL filters, column projections, or transaction-scoped snapshots, pass the array as a parameter and join against `WITH ORDINALITY`:
 
 ```sql
 WITH requested AS (
@@ -48,36 +43,23 @@ LEFT JOIN public.items AS items ON items.id = requested.key
 ORDER BY requested.position;
 ```
 
-The ordinality column distinguishes both occurrences of 42. The left join
-retains all five positions, including the null input and any absent key.
-For a missing key, `row` is SQL `NULL`. In application code, pass the array as a
-parameter rather than concatenating IDs into SQL. The
-[Node.js helper source](https://github.com/profundium/pg_local_cache/blob/master/examples/node-postgres/queries.mjs)
-shows client-side result alignment.
+Every requested position stays intact, duplicates repeat, and missing or `NULL` keys return SQL `NULL`.
 
-## Compare the whole-row API {#whole-row-api}
+## Option 2: Use RESP2 `MGET` for attached whole rows {#whole-row-api}
 
-Use RESP MGET to read complete rows from attached tables. Encode each primary key in a CRUD:<db>.<schema>.<table>:<json pk> key:
-
-RESP MGET returns a RESP2 array in request order. Duplicate keys retain their positions; a missing row returns nil. RESP keys identify primary-key values, so they do not provide a SQL NULL array position. Use the WITH ORDINALITY SQL path above when every SQL input, including NULL, needs an aligned result. Each command accepts at most 1,024 keys, each JSON row is limited to 65,536 bytes, and the encoded reply to 66,560 bytes. RESP MGET does not replace projections, joins, row locks, or arbitrary query-result caching.
+For whole-row primary-key lookups on tables attached to `pg_local_cache`, RESP2 `MGET` guarantees positional parity natively:
 
 ```bash
-REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789 redis-cli -2 -p 56379 MGET 'CRUD:pglc_demo.public.items:{"id":42}' \
+export REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789
+redis-cli -2 -p 56379 MGET \
+  'CRUD:pglc_demo.public.items:{"id":42}' \
   'CRUD:pglc_demo.public.items:{"id":7}' \
   'CRUD:pglc_demo.public.items:{"id":42}' \
   'CRUD:pglc_demo.public.items:{"id":-1}'
 ```
 
-## Keep batching bounded and observable {#bounded-batches}
+Slots `0` and `2` both return row `42`, slot `1` returns row `7`, and slot `3` returns `(nil)`. Note two boundaries compared to SQL:
+- Every RESP key encodes a primary-key value (`CRUD:<db>.<schema>.<table>:<json pk>`), so filter out SQL `NULL` keys client-side before building the command and re-insert `null` at those indices.
+- Each `MGET` command accepts at most **1,024 keys** and **66,560 reply bytes** (`65,536` bytes max per request/row). Split larger batches explicitly—remembering that separate `MGET` calls under `READ COMMITTED` can observe different snapshots.
 
-For more than 1,024 keys, split requests explicitly or retain an ordinary SQL
-query. Chunking across statements can observe different `READ COMMITTED`
-snapshots; choose transaction semantics deliberately. Larger batches also
-increase response size and client decoding work, so “fewer queries” alone does
-not prove a faster request.
-
-For GraphQL, a DataLoader batch function must return one answer per input key
-in the same order. Request-local memoization and PostgreSQL's shared cache are
-separate layers; clear affected loader entries after mutations. See the
-[full batching guide](../docs/batch-primary-key-lookups.md) and compare latency,
-payloads and throughput with the [benchmark runner](../docs/BENCHMARKS.md).
+See [RESP2 clients and batch lookups](../docs/resp.md) for Go, Node.js, and Python examples.

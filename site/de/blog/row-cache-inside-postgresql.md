@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: de
 translation_key: blog-row-cache-inside-postgresql
 title: "Cache-aside ohne Race Condition: Zeilen-Cache in PostgreSQL im Messvergleich"
 description: pg_local_cache 3.1.0 hält heiße Zeilen im PostgreSQL Shared Memory und liefert sie per RESP. Vergleich mit Valkey und Prepared SQL ohne veraltete Zeilen.
-permalink: /de/blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance

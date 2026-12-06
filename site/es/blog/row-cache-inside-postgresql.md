@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: es
 translation_key: blog-row-cache-inside-postgresql
 title: "Cache-aside sin carreras: caché de filas dentro de PostgreSQL, medido"
 description: pg_local_cache 3.1.0 guarda filas frecuentes en memoria compartida de PostgreSQL y las sirve por RESP. Comparación con Valkey y SQL preparado, sin filas obsoletas.
-permalink: /es/blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance

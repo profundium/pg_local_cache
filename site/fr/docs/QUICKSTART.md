@@ -3,21 +3,18 @@ layout: doc
 lang: fr
 translation_key: QUICKSTART
 title: Essayer pg_local_cache localement
-seo_title: "Essayer un cache de lignes PostgreSQL localement | pg_local_cache"
-description: "Exécutez pg_local_cache 3.1.0 dans un PostgreSQL éphémère, lisez des lignes d’exemple via RESP, observez les hits du cache, testez les mises à jour et supprimez la démo sans modifier une base existante."
+seo_title: "Essayer pg_local_cache localement | Cache de lignes PostgreSQL"
+description: "Lancez pg_local_cache 3.1.0 dans un conteneur PostgreSQL 16 jetable, interrogez des lignes via RESP2 MGET authentifié, observez les compteurs de hits et vérifiez le comportement commit et rollback."
 section: Démarrage rapide
 permalink: /fr/docs/QUICKSTART.html
-last_modified_at: "2026-09-16"
+last_modified_at: "2026-12-06"
 ---
 
 # Essayer pg_local_cache localement {#try-pg_local_cache-locally}
 
-Cette démo construit pg_local_cache depuis votre copie dans un serveur PostgreSQL 16 séparé. Elle ne l’installe pas sur un serveur PostgreSQL existant. L'exemple de lecture utilise le listener RESP configuré par la surcouche Compose.
+Exécutez `pg_local_cache` 3.1.0 dans un conteneur Docker PostgreSQL 16 isolé, sans toucher à aucune base de données existante sur l'hôte. Nécessite Git et Docker Compose avec `up --wait`.
 
-Vous avez besoin de Git, Docker et Docker Compose avec la prise en charge de
-`up --wait`. L'image est compilée depuis les sources.
-
-## Démarrer la base de données {#start-the-database}
+## Démarrer le conteneur jetable {#start-the-database}
 
 ```bash
 git clone https://github.com/profundium/pg_local_cache.git
@@ -25,10 +22,9 @@ cd pg_local_cache
 docker compose -f examples/compose.yaml -f examples/compose.resp.yaml up --build --wait
 ```
 
-La démo lie PostgreSQL et RESP aux ports loopback `55432` et `56379`, sans volume persistant, et stocke les données dans un tmpfs local au conteneur. La surcouche RESP se lie dans le réseau du conteneur et active explicitement son écoute en clair de démonstration. L’arrêt du conteneur supprime les données. `demo-only` et le jeton RESP public sont réservés à cette démo loopback ; utilisez vos propres identifiants en production.
+Compose compile l'extension depuis les sources et lie PostgreSQL sur `127.0.0.1:55432` et RESP2 sur `127.0.0.1:56379`, en utilisant un `tmpfs` propre au conteneur. La surcouche de démonstration active un accès en clair sur loopback avec un jeton de développement fixe (`DemoRespToken_0123456789abcdef0123456789`) : remplacez les deux en production.
 
-Si le port 55432 est occupé, définissez `PGLC_DEMO_PORT` avant de démarrer
-Compose et gardez-le défini pour l'exemple Node.js :
+Si le port `55432` est déjà utilisé sur votre machine, exportez `PGLC_DEMO_PORT` avant de lancer Compose et conservez-le pour la vérification Node.js :
 
 ```bash
 export PGLC_DEMO_PORT=55433
@@ -36,7 +32,7 @@ export PGLC_DEMO_PORT=55433
 
 ## Lire via RESP {#read-as-an-application-role}
 
-La configuration crée 4 096 lignes dans `public.items`. Seule cette table est attachée au cache. Le rôle `demo` n’est pas superutilisateur.
+L'initialisation du conteneur insère 4 096 lignes dans `public.items` et n'attache que cette table à `pg_local_cache`.
 
 ```bash
 export REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789
@@ -47,9 +43,9 @@ redis-cli -2 -p 56379 MGET \
   'CRUD:pglc_demo.public.items:{"id":999999}'
 ```
 
-La réponse conserve l’ordre des clés et les doublons. Les première et troisième positions correspondent à la ligne 42 ; la dernière est RESP null, car la clé 999999 n’existe pas. Une requête RESP omet les clés d’entrée nulles ; les helpers client peuvent rétablir ces positions si nécessaire.
+`MGET` conserve les positions d'entrée et les clés dupliquées : les index `0` et `2` renvoient tous deux la ligne `42` sous forme de chaînes JSON, tandis que la clé absente `999999` renvoie `(nil)`.
 
-Inspectez les compteurs en tant qu’administrateur de base :
+Vérifiez l'état des workers et les compteurs de hits du cache depuis `psql` :
 
 ```bash
 docker compose -f examples/compose.yaml exec -T postgres \
@@ -58,38 +54,30 @@ docker compose -f examples/compose.yaml exec -T postgres \
   -c 'SELECT local_cache.stats();'
 ```
 
-Dans cette démo fraîche, `local_cache.health()` doit indiquer `ready: true`, et la répétition des lectures doit augmenter `cache_hits`. Si besoin, consultez `cache_misses`, `database_reads` et `cache_enabled` dans `local_cache.stats()` et `local_cache.health()`.
+`local_cache.health()` renvoie `ready: true`. Exécuter deux fois la commande `MGET` incrémente `cache_hits` dans `local_cache.stats()`.
 
 ## Vérifier commit et rollback {#check-commit-and-rollback}
 
-Avec Node.js 20 ou ultérieur :
+Avec Node.js 20 ou une version ultérieure installé localement, lancez le script de vérification concurrente des écritures et des rollbacks :
 
 ```bash
 npm --prefix examples/node-postgres ci --ignore-scripts
 npm --prefix examples/node-postgres run demo
 ```
 
-Le test utilise RESP pour les lectures et PostgreSQL pour les écritures. Il vérifie un hit chaud, l’ordre d’entrée, les doublons et clés absentes, l’invalidation du cache et la visibilité des mises à jour validées. Les workers RESP utilisent un rôle PostgreSQL configuré et ne partagent ni la transaction SQL ni le snapshot de l’application.
+Le script lit via RESP2 et écrit via SQL avec `pg`. Il vérifie les hits à chaud, la conservation de l'ordre des clés, l'invalidation après `COMMIT` et la préservation du cache après `ROLLBACK`. Comme les workers RESP interrogent PostgreSQL dans de courtes transactions indépendantes sous `pg_local_cache.role`, ils ne voient pas les écritures non validées d'une autre session.
 
-Consultez le [guide d’invalidation du cache](cache-invalidation.md) ou [l’explication des requêtes Node.js](resp.md#nodejs).
-
-## Connecter votre application {#connect-your-application}
-
-- [Node.js](resp.md#nodejs) : utilisez RESP pour les lectures mises en cache et `pg` pour les écritures SQL.
-- [Go](resp.md#go) : utilisez RESP pour les lectures mises en cache et `pgx` pour les écritures SQL.
-- [RESP](resp.md) : connectez-vous avec un client Redis.
-
-Ensuite, [comparez la même charge en SQL préparé et RESP](BENCHMARKS.md#reproduire-avec-bench). Pour signaler des résultats ou un problème de configuration, ouvrez un [rapport de charge](https://github.com/profundium/pg_local_cache/issues/new?template=workload.yml) avec l’environnement, le JSON du benchmark ou le journal d’erreur.
-
-## Supprimer la démo {#remove-the-demo}
+## Arrêter la démo {#remove-the-demo}
 
 ```bash
 docker compose -f examples/compose.yaml -f examples/compose.resp.yaml down
 ```
 
-L'image Docker compilée localement reste disponible pour une autre exécution.
-Aucun service PostgreSQL de l'hôte ne doit être redémarré ni restauré.
+L'arrêt de Compose supprime la base de données en `tmpfs` et laisse l'hôte intact.
 
-Pour une base existante, suivez le [guide d'installation](INSTALL_EXISTING.md).
-Ce chemin a des privilèges, une configuration et des exigences de redémarrage
-différents.
+## Étapes suivantes {#connect-your-application}
+
+- Connecter des clients RESP2 [Go, Node.js ou Python](resp.md)
+- Suivre [l'invalidation avant commit des écritures](cache-invalidation.md)
+- [Installer sur un serveur PostgreSQL 14–18 existant](INSTALL_EXISTING.md)
+- Reproduire [les comparaisons de benchmarks 3.1.0](BENCHMARKS.md#reproduce-with-bench)

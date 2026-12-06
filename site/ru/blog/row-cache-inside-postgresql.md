@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: ru
 translation_key: blog-row-cache-inside-postgresql
 title: "Cache-aside без гонки: кэш строк внутри PostgreSQL и результаты измерений"
 description: pg_local_cache 3.1.0 хранит горячие строки в общей памяти PostgreSQL и отдаёт их по RESP. Сравнение с Valkey и prepared SQL, без устаревших строк.
-permalink: /ru/blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance

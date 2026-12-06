@@ -1,41 +1,37 @@
----
-layout: doc
-lang: en
-translation_key: postgresql-caching
-title: PostgreSQL caching decision guide
-seo_title: "PostgreSQL Caching Decision Guide: Pages, Rows, Views, or Redis"
-description: Compare PostgreSQL page caching, prepared SQL, whole-row caching, materialized views, and Redis by the work each read path avoids.
-section: Guides
-permalink: /docs/postgresql-caching.html
-last_modified_at: "2026-10-04"
----
+# PostgreSQL caching paths compared
 
-# PostgreSQL caching decision guide {#postgresql-caching-decision-guide}
+Every caching option in the PostgreSQL stack skips a different piece of work—and introduces a different failure mode. Instead of comparing product labels, trace **one repeated primary-key lookup** (`id = 42`) and **one concurrent `UPDATE`** through each layer.
 
-This guide compares PostgreSQL page caching, prepared SQL, whole-row caching, materialized views, and Redis by the work each option avoids.
+## Where the work actually sits
 
-## Start with the work you repeat {#start-with-the-work-you-repeat}
+| Layer | Work avoided on hit | Work remaining on hit | Who owns invalidation |
+|---|---|---|---|
+| `shared_buffers` + OS page cache | Disk/NVMe I/O | SQL execution, MVCC visibility checks, tuple projection, JSON serialization | PostgreSQL buffer manager (always current) |
+| Prepared `SELECT ... WHERE id = ANY($1)` | SQL parsing and query planning | Executor node, MVCC snapshot checks, wire serialization | PostgreSQL (always current) |
+| Materialized view | Expensive joins and aggregations | Index/heap scan of the materialized table | Manual `REFRESH MATERIALIZED VIEW` |
+| External Redis / Valkey cache-aside | All PostgreSQL read CPU | Application-managed deserialization, network hop, `DEL` on write | Application code (plus TTL fallback) |
+| `pg_local_cache` (`RESP2 MGET`) | SQL parser/planner, MVCC checks, `row_to_json` serialization | Partition `LWLock` lookup, CRC32C check, RESP framing over loopback/TLS | Extension triggers + `RegisterXactCallback` pre-commit fences |
 
-| Need | Option | Work avoided |
-|---|---|---|
-| Keep table and index pages hot | PostgreSQL `shared_buffers` and OS cache | Fewer storage reads; SQL still runs |
-| Send the same statement many times | Prepared statement | Less repeated parse and plan work; execution still runs |
-| Read complete rows by primary key | Authenticated RESP `MGET` with `pg_local_cache` | Reuses eligible whole-row JSON |
-| Reuse joins or aggregates | Materialized view | Reads persisted results; refresh defines freshness |
-| Share application objects across services | Redis cache-aside | Application-managed keys, TTLs, and invalidation |
+## Trace one lookup against `shared_buffers`
 
-### Pages and prepared SQL {#pages-and-prepared-sql}
+PostgreSQL does not cache `SELECT` results. Even when every heap and index page of `public.items` sits hot in `shared_buffers`, a prepared SQL query (`SELECT row_to_json(i) FROM items i WHERE id = $1`) still acquires page pins, checks MVCC visibility (`xmax`, `xmin`, transaction commit status), extracts columns, and serializes JSON per request.
 
-[`shared_buffers`](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-SHARED-BUFFERS) caches database pages, not final `SELECT` results. PostgreSQL still checks visibility, executes the query, and builds each result. A [prepared statement](https://www.postgresql.org/docs/18/sql-prepare.html) reduces repeated parsing; it still executes against current database state.
+On a single pinned physical server core (2 vCPU, 256 Go clients, hot key), those per-request SQL steps capped prepared SQL at **23,200 req/s**, whereas an allocation-free `pg_local_cache` single-key `MGET` hit reached **209,696 req/s** from the same PostgreSQL host ([3.1.0 benchmarks](BENCHMARKS.md)).
 
-See [row cache vs shared_buffers](row-cache-vs-shared-buffers.md) for work remaining on each path.
+The trade-off is scope:
+- `shared_buffers` serves **every** SQL query, join, projection, and `REPEATABLE READ` snapshot.
+- `pg_local_cache` caches **only whole rows by primary key** over RESP2 `MGET`. Ordinary `SELECT` statements never consult it.
 
-### Whole rows by primary key {#whole-rows-by-primary-key}
+## Trace one concurrent update against Redis cache-aside
 
-`pg_local_cache` stores complete rows in bounded PostgreSQL shared memory. An authenticated RESP `MGET` can return an eligible cached row; ordinary SQL never reads this cache. Misses and ineligible reads use the source table. The endpoint uses one configured database role and does not share the caller's SQL transaction or snapshot. See the [batch guide](batch-primary-key-lookups.md), [technical reference](TECHNICAL.md), and [invalidation guide](cache-invalidation.md).
+Suppose `items.id = 42` holds `revision = 0`. A reader misses Redis, queries Postgres (`revision = 0`), and pauses before calling `SET`. Meanwhile, a writer updates Postgres to `revision = 1`, commits, and runs `DEL items:42` in Redis. When the paused reader resumes and executes `SET`, Redis stores stale `revision = 0` until the TTL expires—and under heavy concurrent updates (`unlimited` rate on 60k Uniform/Zipf keys), `1`–`2` stale sentinel entries consistently appeared in our 120-second Valkey probes.
 
-### Views and external caches {#views-and-external-caches}
+Furthermore, adding `DEL` inside or after every write transaction pays an extra network round-trip on the writer: plain writes paired with `Valkey DEL` dropped write throughput by **28.9%–63.7%** (`UPDATE`) and **28.6%–57.8%** (`INSERT`) compared to plain PostgreSQL writes, whereas `pg_local_cache` trigger tracking lowered write throughput by **3.6%–8.2%** (`UPDATE`) and **3.7%–5.5%** (`INSERT`).
 
-A PostgreSQL [materialized view](https://www.postgresql.org/docs/18/rules-materializedviews.html) stores a query result and refreshes on demand. It suits reports and aggregates where refresh time defines freshness.
+See [Commit-fenced cache invalidation](cache-invalidation.md) for how `pg_local_cache` blocks stale fills using pre-commit dirty markers.
 
-Redis suits application objects shared across processes. The application owns keys, serialization, TTLs, and invalidation. See [PostgreSQL and Redis cache-aside](postgresql-redis-cache.md). Run the [quickstart](QUICKSTART.md) to try the row-cache path.
+## Choose the simplest layer that fits
+
+- **Keep ordinary PostgreSQL + `shared_buffers`** when SQL latency already meets your budget, or when queries rely on joins, `WHERE` filters, aggregates, column projections, RLS, partitioned tables, or `SELECT ... FOR UPDATE`.
+- **Use Redis or Valkey** when you need TTL-expiring ephemeral keys, sorted sets/counters/streams, pub/sub, cross-database caching, or reads that must scale independently across separate cache nodes.
+- **Use `pg_local_cache`** when PostgreSQL stays the single database of record, workloads hammer complete rows by primary key, and stale cache-aside fills on concurrent writes are unacceptable.

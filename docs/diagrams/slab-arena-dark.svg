@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-labelledby="sa-dark-title sa-dark-desc">
+  <title id="sa-dark-title">pg_local_cache partitioned shared memory slab and descriptor layout</title>
+  <desc id="sa-dark-desc">Fixed postmaster shared memory is partitioned into 64 independent LWLock shards. Each partition holds open-addressed ≤128 B descriptors, bounded dirty markers, and 64 KiB slab pages with block classes from 256 B to 16 KiB and 36 B CRC32C payload frames.</desc>
+  <defs>
+    <pattern id="sa-dark-dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#34302B" fill-opacity="0.55"/>
+    </pattern>
+    <filter id="sa-dark-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+    <marker id="sa-dark-arr-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#9A9389" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="sa-dark-arr-hit" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#2DB884" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="sa-dark-arr-fence" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#EF5635" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="sa-dark-arr-ochre" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5L8.5 5L1 8.5" fill="none" stroke="#E59A38" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .sa-dark-sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .sa-dark-mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="1200" height="540" rx="20" fill="#141311"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="538.5" rx="19.5" fill="url(#sa-dark-dots)" stroke="#2B2823" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(36, 28)">
+    <rect x="0" y="2" width="18" height="4" rx="1.5" fill="#F4F1EA"/>
+    <rect x="21" y="2" width="7" height="4" rx="1.5" fill="#EF5635"/>
+    <rect x="0" y="9" width="28" height="4" rx="1.5" fill="#F4F1EA" fill-opacity="0.55"/>
+    <rect x="0" y="16" width="19" height="4" rx="1.5" fill="#F4F1EA" fill-opacity="0.28"/>
+    <rect x="22" y="16" width="6" height="4" rx="1.5" fill="none" stroke="#EF5635" stroke-width="1.3"/>
+    <text x="42" y="11" fill="#A39C92" font-size="11.5" font-weight="600" letter-spacing="0.08em" class="sa-dark-mono">SHARED MEMORY · 3.1.0 STORAGE</text>
+    <text x="42" y="33" fill="#F4F1EA" font-size="20" font-weight="700" letter-spacing="-0.02em" class="sa-dark-sans">Partitioned descriptors, slabs &amp; payload frames</text>
+  </g>
+  <g transform="translate(1036.4, 38)">
+    <circle cx="9" cy="8" r="4.5" fill="#E59A38"/>
+    <text x="24" y="12" fill="#A39C92" font-size="12" font-weight="500" class="sa-dark-sans">Payload frame</text>
+  </g>
+  <g transform="translate(900.0, 38)">
+    <circle cx="9" cy="8" r="4.5" fill="#2DB884"/>
+    <text x="24" y="12" fill="#A39C92" font-size="12" font-weight="500" class="sa-dark-sans">64 KiB slabs</text>
+  </g>
+  <g transform="translate(706.0, 38)">
+    <circle cx="9" cy="8" r="4.5" fill="#EF5635"/>
+    <text x="24" y="12" fill="#A39C92" font-size="12" font-weight="500" class="sa-dark-sans">Metadata &amp; fence</text>
+  </g>
+  <line x1="36" y1="84" x2="1164" y2="84" stroke="#2B2823" stroke-width="1"/>
+
+  <g>
+    <rect x="44" y="106" width="1112" height="398" rx="16" fill="#22201C" stroke="#332F2A" stroke-width="1.5"/>
+    <text x="68" y="138" fill="#F4F1EA" font-size="13" font-weight="700" class="sa-dark-mono">memory_budget_mb (default 384 MiB · fixed at postmaster startup)  |  lock_partitions = 64 independent LWLock shards</text>
+  </g>
+  <g filter="url(#sa-dark-shadow)">
+    <rect x="68" y="160" width="332" height="318" rx="14" fill="#1C1A17" stroke="#332F2A" stroke-width="1.5"/>
+    <text x="90" y="194" fill="#EF5635" font-size="12" font-weight="700" letter-spacing="0.06em" class="sa-dark-mono">PARTITION 0 .. 63 · INDEX</text>
+    <text x="90" y="220" fill="#F4F1EA" font-size="18" font-weight="700" class="sa-dark-sans">Descriptors &amp; Markers</text>
+    <text x="90" y="248" fill="#A39C92" font-size="13.5" class="sa-dark-sans">Fixed-size ≤ 128 B slots separated from</text>
+    <text x="90" y="268" fill="#A39C92" font-size="13.5" class="sa-dark-sans">payload storage; zero malloc per request.</text>
+
+    <rect x="90" y="290" width="288" height="38" rx="8" fill="#22201C"/>
+    <text x="106" y="314" fill="#F4F1EA" font-size="12.5" font-weight="600" class="sa-dark-mono">cache_entries · 128 .. 16,777,216</text>
+
+    <rect x="90" y="338" width="288" height="38" rx="8" fill="#22201C"/>
+    <text x="106" y="362" fill="#F4F1EA" font-size="12.5" font-weight="600" class="sa-dark-mono">open-addressed · max 64 probes</text>
+
+    <rect x="90" y="386" width="288" height="38" rx="8" fill="#2E1914"/>
+    <text x="106" y="410" fill="#EF5635" font-size="12.5" font-weight="600" class="sa-dark-mono">bounded dirty-key marker ring</text>
+
+    <text x="90" y="454" fill="#A39C92" font-size="12.5" class="sa-dark-sans">Sampled eviction bounds critical-section latency.</text>
+  </g>
+  <g filter="url(#sa-dark-shadow)">
+    <rect x="424" y="160" width="352" height="318" rx="16" fill="#0B0A09" stroke="#423D36" stroke-width="1.6"/>
+    <rect x="444" y="160" width="312" height="3.5" rx="1.75" fill="#2DB884"/>
+    <text x="448" y="194" fill="#2DB884" font-size="12" font-weight="700" letter-spacing="0.06em" class="sa-dark-mono">64 KiB SLAB ARENA</text>
+    <text x="448" y="220" fill="#F4F1EA" font-size="18" font-weight="700" class="sa-dark-sans">Geometric Size Classes</text>
+    <text x="448" y="248" fill="#A69F95" font-size="13.5" class="sa-dark-sans">Blocks scale from 256 B up to 16 KiB</text>
+    <text x="448" y="268" fill="#A69F95" font-size="13.5" class="sa-dark-sans">so large values never evict tiny hot rows.</text>
+
+    <!-- Visual size-class bars -->
+    <g transform="translate(448, 290)">
+      <rect x="0" y="0" width="76" height="32" rx="6" fill="#2DB884" fill-opacity="0.22" stroke="#2DB884" stroke-width="1.2"/>
+      <text x="38" y="20" text-anchor="middle" fill="#F4F1EA" font-size="11.5" font-weight="600" class="sa-dark-mono">256 B</text>
+
+      <rect x="84" y="0" width="102" height="32" rx="6" fill="#2D2A25"/>
+      <text x="135" y="20" text-anchor="middle" fill="#F4F1EA" font-size="11.5" font-weight="600" class="sa-dark-mono">512 B · 1 K</text>
+
+      <rect x="194" y="0" width="110" height="32" rx="6" fill="#2D2A25"/>
+      <text x="249" y="20" text-anchor="middle" fill="#F4F1EA" font-size="11.5" font-weight="600" class="sa-dark-mono">4 K ··· 16 KiB</text>
+    </g>
+
+    <rect x="448" y="338" width="304" height="38" rx="8" fill="#2D2A25"/>
+    <text x="464" y="362" fill="#F4F1EA" font-size="12.5" font-weight="600" class="sa-dark-mono">positive: Key + Row JSON</text>
+
+    <rect x="448" y="386" width="304" height="38" rx="8" fill="#2D2A25"/>
+    <text x="464" y="410" fill="#A69F95" font-size="12.5" font-weight="600" class="sa-dark-mono">negative: Key-only tombstone</text>
+
+    <text x="448" y="454" fill="#A69F95" font-size="12.5" class="sa-dark-sans">Rows &gt; 16 KiB serve live via SPI (&lt;= 65,536 B).</text>
+  </g>
+  <g filter="url(#sa-dark-shadow)">
+    <rect x="800" y="160" width="332" height="318" rx="14" fill="#1C1A17" stroke="#332F2A" stroke-width="1.5"/>
+    <text x="822" y="194" fill="#E59A38" font-size="12" font-weight="700" letter-spacing="0.06em" class="sa-dark-mono">INTEGRITY &amp; SCHEMA SAFETY</text>
+    <text x="822" y="220" fill="#F4F1EA" font-size="18" font-weight="700" class="sa-dark-sans">Row Payload Frame</text>
+    <text x="822" y="248" fill="#A39C92" font-size="13.5" class="sa-dark-sans">Every slab payload is self-verifying on read</text>
+    <text x="822" y="268" fill="#A39C92" font-size="13.5" class="sa-dark-sans">before copying bytes to the client socket.</text>
+
+    <!-- Stacked binary frame layout -->
+    <rect x="822" y="290" width="288" height="38" rx="8" fill="#2B2012" stroke="#E59A38" stroke-width="1.1"/>
+    <text x="838" y="314" fill="#E59A38" font-size="12.5" font-weight="600" class="sa-dark-mono">36 B Header + CRC32C Checksum</text>
+
+    <rect x="822" y="338" width="288" height="38" rx="8" fill="#22201C"/>
+    <text x="838" y="362" fill="#F4F1EA" font-size="12.5" font-weight="600" class="sa-dark-mono">TupleDesc Schema Fingerprint</text>
+
+    <rect x="822" y="386" width="288" height="38" rx="8" fill="#22201C"/>
+    <text x="838" y="410" fill="#F4F1EA" font-size="12.5" font-weight="600" class="sa-dark-mono">Shard Fence Gen + Row JSON</text>
+
+    <text x="822" y="454" fill="#A39C92" font-size="12.5" class="sa-dark-sans">ALTER TABLE invalidates mismatched schemas.</text>
+  </g>
+</svg>

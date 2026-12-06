@@ -2,92 +2,66 @@
 layout: doc
 lang: zh
 translation_key: UPGRADING
-title: 将 pg_local_cache 升级到 3.1.0
+title: "将 pg_local_cache 升级到 3.1.0"
 seo_title: "将 pg_local_cache 升级到 3.1.0"
-description: 从 3.0.0 或 2.x 升级 pg_local_cache，检查 3.1 容量与 worker 设置，并在重启后验证扩展。
-section: 安装
+description: "从 3.0.0 或 2.x 升级到 pg_local_cache 3.1.0，检查新的 slab 与 worker 设置，并验证重启后的 worker。"
+section: "快速开始"
 permalink: /zh/docs/UPGRADING.html
-last_modified_at: "2026-10-06"
+last_modified_at: "2026-12-06"
 ---
+# 升级到 pg_local_cache 3.1.0 {#upgrade-to-pg-local-cache-3-1-0}
 
-# 将 pg_local_cache 升级到 3.1.0 {#upgrade-pg_local_cache-from-2x-to-310}
+3.1.0 用 64 KiB slab arena 替换了固定宽度的行槽位，对缓存锁进行分区，新增了无分配的单键命中快速路径，并按 worker 延后处理因关系锁而未命中的请求。
 
-3.0.0 移除了 SQL 函数 `local_cache.mget(regclass, anyarray)`。请使用经过
-身份验证的 RESP `MGET` 读取缓存的完整行。RESP worker 使用已配置的
-PostgreSQL 角色，不会继承应用的 SQL 权限、事务或快照。投影、连接、行锁
-以及需要应用会话语义的读取仍使用 SQL。[RESP 指南](resp.md)介绍客户端
-设置和键编码。
+## 从 3.0.0 升级 {#upgrade-from-3-0-0}
 
-## 从 3.0.0 升级 {#upgrade-from-300}
+`3.0.0--3.1.0` SQL 迁移脚本是空操作：目录表、已附加的映射和触发器都不会改变。由于共享库和共享内存布局已经变化，你必须安装 3.1.0 二进制文件并重启 PostgreSQL。
 
-3.1.0 会更改共享库和共享内存布局。安装适用于当前 PostgreSQL 主版本的
-3.1.0 软件包或库，并在使用前重启 PostgreSQL。`3.0.0--3.1.0` SQL 迁移
-不做更改：SQL 对象、已附加表的映射和触发器均保持不变。请在每个数据库
-中执行扩展更新，以记录版本 `3.1.0`。
-
-### 设置变更 {#setting-changes}
-
-| 设置 | 3.1.0 行为 |
-|---|---|
-| `pg_local_cache.cache_entries` | 范围为 `128`–`16777216` 个描述符。内置默认值 `262144` 按默认 384 MiB 预算计算，并至少为 arena 页面预留一半预算。实际字节容量取决于 arena 和行大小；超出配置内存预算时，启动会失败。 |
-| `pg_local_cache.lock_partitions` | 默认 `64`；取值为 `16` 至 `256` 的 2 次幂。小型缓存会使用较少分区。 |
-| `pg_local_cache.dirty_marker_entries` | 默认 `-1` 表示自动计算：`min(16384, max(1024, floor(cache_entries / 4)))`。显式范围：`128`–`1048576`。 |
-| `pg_local_cache.dirty_marker_memory_mb` | 默认 `-1` 表示自动计算：`min(16, max(1, floor(memory_budget_mb / 25)))` MiB。显式范围：`1`–`1024` MiB。 |
-| `pg_local_cache.max_clients_per_worker` | 默认 `64`；范围扩大到 `1`–`4096`。`max_clients` 不得超过 `workers × max_clients_per_worker`。每个 worker 的软 `RLIMIT_NOFILE` 至少为 `min(max_clients, max_clients_per_worker) + 33`；需要时提高进程或容器的 `nofile` 限制。 |
-| `pg_local_cache.max_deferred_misses` | 新设置。默认 `8`；每个 worker 的关系锁阻塞请求范围为 `1`–`64`。 |
-
-3.1.0 没有删除或重命名 3.0.0 的设置。以上设置都需要重启后生效。
-
-`local_cache.stats()` 新增 `fast_path_hits`、`fast_path_fallbacks` 和`fast_path_fallback_key_form`、`fast_path_fallback_mapping_shape`、`fast_path_fallback_multi_key` 和 `fast_path_fallback_cache_state`；`cache_memory_capacity_bytes`、`cache_memory_used_bytes`、
-`cache_fragmentation_bytes`、`arena_admission_rejections_total`；
-`dirty_marker_capacity`、`dirty_marker_entries`、`dirty_marker_highwater`、
-`dirty_marker_fallbacks_total`、`dirty_marker_entries_effective`、
-`dirty_marker_memory_mb_effective`、`dirty_marker_memory_capacity_bytes`、
-`dirty_key_limit_fallbacks`，以及 `lock_partitions`、`max_clients_per_worker`
-和 `client_slots`。RESP `STAT` 新增 worker 本地字段
-`deferred_misses_total`、`deferred_misses_current`、`deferred_timeouts_total`
-和 `deferred_rejections_total`。
-
-升级步骤：
-
-1. 安装适用于当前 PostgreSQL 主版本的 3.1.0 软件包或库。
-2. 检查上述设置。增加客户端槽位时，按公式提高进程或容器的软 `nofile` 限制。
-3. 重启 PostgreSQL，以加载新库并分配新的共享内存布局。
-4. 在每个安装了扩展的数据库中，以数据库超级用户连接并执行：
+1. 为你的 PostgreSQL 主版本安装 3.1.0 软件包，或从源码构建。
+2. 对照下方更新后的 3.1.0 设置检查 `postgresql.conf`。如果你提高了 `max_clients` 或 `max_clients_per_worker`，请确认 PostgreSQL 进程的 `RLIMIT_NOFILE` 满足 `min(max_clients, max_clients_per_worker) + 33`。
+3. 重启 PostgreSQL，使 postmaster 加载新的共享库。
+4. 以超级用户身份连接到安装了该扩展的每个数据库，并记录版本升级：
 
    ```sql
    ALTER EXTENSION pg_local_cache UPDATE;
    ```
 
-5. 验证库版本和 workers：
+5. 确认正在运行的共享库与 worker 一致：
 
    ```sql
    SELECT current_setting('pg_local_cache.binary_version');
    SELECT local_cache.health();
    ```
 
-   库版本必须为 `3.1.0`；health 必须显示
-   `workers_running = workers_configured`。
+   `binary_version` 必须返回 `3.1.0`，且 `health()` 必须显示 `workers_running = workers_configured`。
 
-## 从 2.x 升级 {#upgrade-from-2x}
+### 3.1.0 中更改或新增的设置 {#settings-changed-or-added-in-3-1-0}
 
-升级前，将应用从 SQL `mget` 切换到 RESP `MGET`，使用专用 worker 角色和所需
-授权模型。如果 2.x listener 绑定到非 loopback 地址，请在重启前配置原生
-RESP TLS，并提供证书和密钥。设置 `pg_local_cache.tls_ca_file` 可强制验证
-客户端证书（mTLS）。RESP TLS 与 PostgreSQL `ssl_*` 无关。如果必须使用明文，
-请显式设置 `pg_local_cache.allow_plaintext_network = on`，且仅用于可信网络。
-未配置 TLS 或此许可时，非 loopback RESP worker 不会启动。
+3.0.0 的任何设置都没有被删除或重命名；以下所有设置都在重启后生效。
 
-从 2.x 到 3.0 的 SQL 迁移删除了 SQL 读取 API 及其计数器，因此
-`local_cache.metrics()` 的结果类型发生变化。自定义授权会保留。依赖
-`local_cache.metrics()` 的用户对象可能阻止迁移；迁移不会使用 `CASCADE`，
-因此请调整或删除依赖对象后重试。这些 SQL 变更属于早期 3.0 迁移，不属于
-3.1 的空 SQL 迁移。随后按上述步骤安装、重启、更新扩展并验证。PostgreSQL 会先应用此前从 2.x 到 3.0 的迁移，再应用从 3.0.0 到 3.1.0 的空迁移。
+| 设置 | 默认值 | 3.1.0 行为 |
+|---|---|---|
+| `pg_local_cache.cache_entries` | `262144` | 描述符上限（`128`–`16777216`），其大小需保证 `memory_budget_mb` 的至少一半用于 arena 页面。实际行数取决于负载大小。 |
+| `pg_local_cache.lock_partitions` | `64` | 2 的幂（`16`–`256`）。小缓存会将分区缩减，直至每个分区 32 个描述符，且分区数下限为 16。 |
+| `pg_local_cache.dirty_marker_entries` | `-1`（自动） | 自动公式：`min(16384, max(1024, floor(cache_entries / 4)))`；显式设置范围为 `128`–`1048576`。 |
+| `pg_local_cache.dirty_marker_memory_mb` | `-1`（自动） | 自动公式：`min(16, max(1, floor(memory_budget_mb / 25)))` MiB；显式设置范围为 `1`–`1024` MiB。 |
+| `pg_local_cache.max_clients_per_worker` | `64` | 范围扩大为 `1`–`4096`；`max_clients` 不得超过 `workers × max_clients_per_worker`。 |
+| `pg_local_cache.max_deferred_misses` | `8` | 新增。每个 worker 的有界队列（`1`–`64`，缓冲区上限 512 KiB），用于存放因 `AccessShareLock` 而受阻的未命中请求。 |
 
-## 回滚到 2.0.4 {#rollback-to-204}
+`local_cache.stats()`、`local_cache.metrics()` 和 RESP `STAT` 中新增的遥测计数器记录在[指标与健康状态](/zh/docs/TECHNICAL#sql-api-metrics-and-health)中。
 
-没有降级脚本。若要返回 2.0.4，请重新安装其软件包，重启 PostgreSQL 以加载
-旧库，分离所有已映射的表，然后在每个数据库中重新创建扩展并重新附加表：
+## 从 2.x 升级 {#upgrade-from-2-x}
+
+3.0.0 移除了 `local_cache.mget(regclass, anyarray)`，并更改了 `local_cache.metrics()` 的返回列。升级 2.x 集群之前：
+
+1. 将应用程序的读取从 SQL `local_cache.mget(...)` 迁移到使用非超级用户 worker 角色并经过认证的 [RESP2 `MGET`](/zh/docs/resp)。
+2. 对于非回环监听地址，请使用证书配置 `pg_local_cache.tls = on`（或在可信私有网络上显式设置 `pg_local_cache.allow_plaintext_network = on`）。否则 worker 会拒绝绑定非回环明文地址。
+3. 删除或更新直接依赖 `local_cache.metrics()` 的用户视图或函数（`2.x--3.0.0` 迁移不使用 `CASCADE`）。
+4. 安装 3.1.0，重启 PostgreSQL，然后执行 `ALTER EXTENSION pg_local_cache UPDATE;`。PostgreSQL 会自动链式执行 `2.0.x -> 3.0.0 -> 3.1.0`。
+
+## 回滚到 2.0.4 {#roll-back-to-2-0-4}
+
+没有降级 SQL 脚本。要回退到 2.0.4，请保存 `local_cache.mapping` 的表列表和授权，重新安装 2.0.4 二进制文件，重启 PostgreSQL，解除所有表的附加，然后重新创建扩展：
 
 ```sql
 SELECT local_cache.detach_table('public.items'::regclass);
@@ -96,13 +70,8 @@ CREATE EXTENSION pg_local_cache VERSION '2.0.4';
 SELECT local_cache.attach_table('public.items'::regclass);
 ```
 
-对每张表重复 `detach_table` 和 `attach_table`。回滚前保存已附加表清单和
-扩展自定义授权。依赖扩展函数的用户对象可能阻止删除；请单独处理这些依赖。
+## 库文件解析 {#library-resolution}
 
-## 库查找路径 {#library-lookup-path}
+`pg_local_cache.control` 指定了裸的 `module_pathname = 'pg_local_cache'`，通过 `dynamic_library_path`（默认为 `$libdir`）解析。如果你的服务器覆盖了 `dynamic_library_path`，请确保其中包含 `pg_local_cache.so` 所在的目录。
 
-control 文件在 `module_pathname` 中使用裸库名 `pg_local_cache`。PostgreSQL
-通过 `dynamic_library_path` 解析该名称（默认包含 `$libdir`）。如果服务器
-覆盖了该设置，请在重启前加入软件包安装 `pg_local_cache` 的目录。
-
-2.x 文档：https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs
+已归档的 2.x 文档：[v2.0.4/docs](https://github.com/profundium/pg_local_cache/tree/v2.0.4/docs)。

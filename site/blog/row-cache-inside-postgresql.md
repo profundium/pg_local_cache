@@ -1,10 +1,13 @@
 ---
-layout: post
+layout: doc
+sidebar: false
+aside: false
+prev: false
+next: false
 lang: en
 translation_key: blog-row-cache-inside-postgresql
 title: "Cache-aside without the race: a row cache inside PostgreSQL, measured"
 description: "pg_local_cache 3.1.0 keeps hot rows in PostgreSQL shared memory, serves them over RESP and never caches a row older than the last commit. Results against Valkey and prepared SQL."
-permalink: /blog/row-cache-inside-postgresql/
 date: "2026-10-12"
 last_modified_at: "2026-10-12"
 topic: performance
