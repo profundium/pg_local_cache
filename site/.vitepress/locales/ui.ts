@@ -115,6 +115,7 @@ export interface LocaleStrings {
   }
   docBar: {
     docsRoot: string
+    blogRoot: string
     copyPage: string
     copiedPage: string
   }
@@ -300,11 +301,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: 'Docs',
+      blogRoot: 'Blog',
       copyPage: 'Copy page',
       copiedPage: 'Copied',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · C extension (v3.1.0) · MIT License',
+      summary: 'PostgreSQL 14–19 · C extension (v3.1.0) · MIT License',
       releases: 'Releases',
       license: 'MIT',
     },
@@ -483,11 +485,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: 'Документация',
+      blogRoot: 'Блог',
       copyPage: 'Копировать страницу',
       copiedPage: 'Скопировано',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · C-расширение (v3.1.0) · Лицензия MIT',
+      summary: 'PostgreSQL 14–19 · C-расширение (v3.1.0) · Лицензия MIT',
       releases: 'Релизы',
       license: 'MIT',
     },
@@ -666,11 +669,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: 'Dokumentation',
+      blogRoot: 'Blog',
       copyPage: 'Seite kopieren',
       copiedPage: 'Kopiert',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · C-Erweiterung (v3.1.0) · MIT-Lizenz',
+      summary: 'PostgreSQL 14–19 · C-Erweiterung (v3.1.0) · MIT-Lizenz',
       releases: 'Releases',
       license: 'MIT',
     },
@@ -849,11 +853,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: 'Docs',
+      blogRoot: 'Blog',
       copyPage: 'Copiar página',
       copiedPage: 'Copiado',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · Extensión C (v3.1.0) · Licencia MIT',
+      summary: 'PostgreSQL 14–19 · Extensión C (v3.1.0) · Licencia MIT',
       releases: 'Versiones',
       license: 'MIT',
     },
@@ -1032,11 +1037,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: 'Docs',
+      blogRoot: 'Blog',
       copyPage: 'Copier la page',
       copiedPage: 'Copié',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · Extension C (v3.1.0) · Licence MIT',
+      summary: 'PostgreSQL 14–19 · Extension C (v3.1.0) · Licence MIT',
       releases: 'Versions',
       license: 'MIT',
     },
@@ -1215,11 +1221,12 @@ export const LOCALES: Record<LocaleCode, LocaleStrings> = {
     },
     docBar: {
       docsRoot: '文档',
+      blogRoot: '博客',
       copyPage: '复制本页',
       copiedPage: '已复制',
     },
     footer: {
-      summary: 'PostgreSQL 14–18 · C 扩展 (v3.1.0) · MIT 协议',
+      summary: 'PostgreSQL 14–19 · C 扩展 (v3.1.0) · MIT 协议',
       releases: '版本发布',
       license: 'MIT',
     },

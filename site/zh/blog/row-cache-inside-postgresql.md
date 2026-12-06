@@ -77,7 +77,7 @@ pg_local_cache 将缓存放进 PostgreSQL 本身，因此缓存及其需要跟�
 
 ## 开始使用 {#try-it}
 
-pg_local_cache 支持 PostgreSQL 14–18，采用 MIT 许可证。可从
+pg_local_cache 支持 PostgreSQL 14–19，采用 MIT 许可证。可从
 [GitHub Releases](https://github.com/profundium/pg_local_cache/releases)（deb
 和 rpm）、[PGXN](https://pgxn.org/dist/pg_local_cache/) 或 Pigsty 仓库安装，
 然后阅读[快速入门](../docs/QUICKSTART.md)。

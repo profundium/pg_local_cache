@@ -91,7 +91,7 @@ unique.
 
 ## Essayer {#try-it}
 
-pg_local_cache prend en charge PostgreSQL 14–18 et est distribué sous licence
+pg_local_cache prend en charge PostgreSQL 14–19 et est distribué sous licence
 MIT. Installez-le depuis les [versions GitHub](https://github.com/profundium/pg_local_cache/releases)
 (deb et rpm), [PGXN](https://pgxn.org/dist/pg_local_cache/) ou les dépôts Pigsty,
 puis suivez le [guide de démarrage rapide](../docs/QUICKSTART.md).

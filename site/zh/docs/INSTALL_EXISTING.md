@@ -2,16 +2,16 @@
 layout: doc
 lang: zh
 translation_key: INSTALL_EXISTING
-title: "在 PostgreSQL 14–18 上安装 pg_local_cache"
-seo_title: "在 PostgreSQL 14–18 上安装 pg_local_cache"
+title: "在 PostgreSQL 14–19 上安装 pg_local_cache"
+seo_title: "在 PostgreSQL 14–19 上安装 pg_local_cache"
 description: "安装经过校验的 Debian 或 RPM 软件包，通过 PGXN 或 PGXS 构建，配置 shared_preload_libraries 与 mTLS，并初始化 pg_local_cache。"
 section: "快速开始"
 permalink: /zh/docs/INSTALL_EXISTING.html
 last_modified_at: "2026-12-06"
 ---
-# 在 PostgreSQL 14–18 上安装 {#install-on-postgresql-14-18}
+# 在 PostgreSQL 14–19 上安装 {#install-on-postgresql-14-19}
 
-`pg_local_cache` 可在 Linux 上配合 PostgreSQL 14–18 运行。安装需要数据库超级用户权限；通过 `shared_preload_libraries` 加载共享内存模块需要重启一次 PostgreSQL。
+`pg_local_cache` 可在 Linux 上配合 PostgreSQL 14–19 运行。安装需要数据库超级用户权限；通过 `shared_preload_libraries` 加载共享内存模块需要重启一次 PostgreSQL。
 
 ## 1. 安装二进制文件 {#install-the-binary}
 

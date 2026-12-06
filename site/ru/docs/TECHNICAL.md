@@ -12,7 +12,7 @@ last_modified_at: "2026-12-06"
 
 # Техническая справка {#pg_local_cache-technical-reference}
 
-Внутренние ограничения, размер разделяемой памяти, функции SQL, команды RESP2 и настройки GUC для `pg_local_cache` 3.1.0. Шаги установки описаны в [установке на PostgreSQL 14–18](INSTALL_EXISTING.md).
+Внутренние ограничения, размер разделяемой памяти, функции SQL, команды RESP2 и настройки GUC для `pg_local_cache` 3.1.0. Шаги установки описаны в [установке на PostgreSQL 14–19](INSTALL_EXISTING.md).
 
 ## Поддерживаемые таблицы и ключи {#supported-tables-and-keys}
 

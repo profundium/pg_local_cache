@@ -79,5 +79,5 @@ L'arrêt de Compose supprime la base de données en `tmpfs` et laisse l'hôte in
 
 - Connecter des clients RESP2 [Go, Node.js ou Python](resp.md)
 - Suivre [l'invalidation avant commit des écritures](cache-invalidation.md)
-- [Installer sur un serveur PostgreSQL 14–18 existant](INSTALL_EXISTING.md)
+- [Installer sur un serveur PostgreSQL 14–19 existant](INSTALL_EXISTING.md)
 - Reproduire [les comparaisons de benchmarks 3.1.0](BENCHMARKS.md#reproduce-with-bench)

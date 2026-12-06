@@ -21,8 +21,8 @@ const DOCS_META = {
   },
   'INSTALL_EXISTING.md': {
     translation_key: 'INSTALL_EXISTING',
-    title: 'Install pg_local_cache on PostgreSQL 14–18',
-    seo_title: 'Install pg_local_cache on PostgreSQL 14–18',
+    title: 'Install pg_local_cache on PostgreSQL 14–19',
+    seo_title: 'Install pg_local_cache on PostgreSQL 14–19',
     description:
       'Install verified Debian or RPM packages, build via PGXN or PGXS, configure shared_preload_libraries and mTLS, and initialize pg_local_cache.',
     section: 'Get started',
