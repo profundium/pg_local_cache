@@ -3,8 +3,10 @@ PGLC_SRCDIR := $(dir $(firstword $(MAKEFILE_LIST)))
 EXTENSION = pg_local_cache
 MODULE_big = pg_local_cache
 
-OBJS = src/pg_local_cache.o \
-	src/pg_local_cache_worker.o src/resp.o src/key_codec.o \
+OBJS = src/pg_local_cache.o src/pglc_cache.o src/pglc_xact.o \
+	src/pglc_sql.o src/pglc_test_hooks.o \
+	src/pg_local_cache_worker.o src/worker_io.o src/worker_cmd.o \
+	src/worker_mappings.o src/resp.o src/key_codec.o \
 	src/row_payload.o src/cache_arena.o src/cache_index.o
 
 DATA := $(patsubst $(PGLC_SRCDIR)%,%,$(wildcard $(PGLC_SRCDIR)sql/pg_local_cache--*.sql))
