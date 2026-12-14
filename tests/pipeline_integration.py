@@ -41,7 +41,7 @@ _NEXT_TEST_ROW_ID = 10_000_000_000 + (os.getpid() % 100_000) * 100_000
 BACKPRESSURE_VALUE_BYTES = 3_900
 MAX_PIPELINE_INPUT_BYTES = 65_536
 MAX_RESPONSE_BYTES = 65_536 + 1_024
-# Mirrors PGLC_OUTPUT_BUFFER_MAX in src/pg_local_cache_worker.c.
+# Mirrors PGLC_OUTPUT_BUFFER_MAX in src/pglc_worker_internal.h.
 PGLC_OUTPUT_BUFFER_MAX_BYTES = MAX_RESPONSE_BYTES + 16 * 1024
 
 if WORKER_ROLE and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]{0,62}", WORKER_ROLE):
