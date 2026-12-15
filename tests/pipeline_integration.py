@@ -330,7 +330,7 @@ def wait_for_mapping(client: RespConnection, key: str) -> bytes:
             assert isinstance(value, bytes)
             return value
         except RespError as error:
-            if "unknown KVik table mapping" not in str(error):
+            if "unknown table mapping" not in str(error):
                 raise
             if time.monotonic() >= deadline:
                 raise
@@ -677,7 +677,7 @@ def test_mget(table: str, composite_table: str, scoped_table: str) -> None:
             client.command("MGET", key_one, malformed)
             raise AssertionError("partially valid MGET did not fail")
         except RespError as error:
-            assert "unknown KVik table mapping" in str(error)
+            assert "unknown table mapping" in str(error)
         after_invalid = json.loads(client.command("STAT"))
         for counter in (
             "client_mget_keys",
@@ -1614,6 +1614,62 @@ def test_mget_statement_timeout_cleanup(table: str) -> None:
         finish_writer(locker, commit=True)
         locker = None
         assert mget_one(client, key) is None
+    finally:
+        if locker is not None:
+            finish_writer(locker, commit=True)
+        peer.close()
+        client.close()
+
+
+def test_get_pipeline_and_deadline(table: str) -> None:
+    warm_id, locked_id, missing_id = allocate_test_row_ids(table, 3)
+    sql(f"INSERT INTO public.{table} (id, value) VALUES ({warm_id}, 'get-warm')")
+    warm_key = crud_key(table, warm_id)
+    locked_key = crud_key(table, locked_id)
+    missing_key = crud_key(table, missing_id)
+    client = RespConnection(socket_timeout=10)
+    peer = same_worker_peer(client)
+    locker: subprocess.Popen[str] | None = None
+    try:
+        expected = row_bytes(warm_id, "get-warm")
+        assert client.command("GET", warm_key) == expected
+        client.socket.sendall(
+            client.encode("ECHO", "before-get")
+            + client.encode("GET", warm_key)
+            + client.encode("MGET", warm_key)
+            + client.encode("GET", missing_key)
+            + client.encode("ECHO", "after-get")
+        )
+        assert client.read_response() == b"before-get"
+        assert client.read_response() == expected
+        assert client.read_response() == [expected]
+        assert client.read_response() is None
+        assert client.read_response() == b"after-get"
+
+        before = json.loads(peer.command("STAT"))
+        locker = start_table_locker(
+            table, application_name=f"pglc_get_error_lock_{os.getpid()}"
+        )
+        client.socket.sendall(
+            client.encode("ECHO", "before-get-deadline")
+            + client.encode("GET", locked_key)
+            + client.encode("ECHO", "after-get-deadline")
+        )
+        wait_for_worker_stat(
+            peer,
+            "deferred_misses_current",
+            int(before["deferred_misses_current"]) + 1,
+        )
+        assert client.read_response() == b"before-get-deadline"
+        try:
+            client.read_response()
+            raise AssertionError("relation-locked GET did not expire")
+        except RespError as error:
+            assert "ERR GET deadline exceeded" in str(error)
+        assert client.read_response() == b"after-get-deadline"
+        finish_writer(locker, commit=True)
+        locker = None
+        assert client.command("GET", locked_key) is None
     finally:
         if locker is not None:
             finish_writer(locker, commit=True)
@@ -3940,6 +3996,7 @@ def main() -> None:
             test_disconnect_clears_deferred_mget(table)
             # Existing stale-read stress test covers the snapshot/store race statistically.
             test_mget_statement_timeout_cleanup(table)
+            test_get_pipeline_and_deadline(table)
             test_mget_mapping_reload_cleanup(table)
             test_ddl_lock_does_not_stall_other_relations(table, scoped_table)
             test_pipeline_budget_is_a_fairness_yield()

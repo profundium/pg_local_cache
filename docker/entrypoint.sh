@@ -100,32 +100,19 @@ if (( port != 0 )); then
         || fail "PG_LOCAL_CACHE_AUTH_TOKEN_FILE must point to an input secret"
     [[ -f "$token_file" ]] \
         || fail "auth token file does not exist: ${token_file}"
-    [[ ! -L "$token_file" ]] \
-        || fail "auth token file must not be a symbolic link"
 
-    token_mode="$(stat -c '%a' "$token_file")"
-    [[ "$token_mode" == "600" ]] \
-        || fail "auth token file must have mode 0600 (actual: ${token_mode})"
-
-    token_bytes="$(stat -c '%s' "$token_file")"
-    auth_token="$(<"$token_file")"
-    token_suffix_bytes=0
-    token_last_byte="$(tail -c 1 "$token_file" | od -An -tu1 | tr -d ' \n')"
-    token_last_two="$(tail -c 2 "$token_file" | od -An -tx1 | tr -d ' \n')"
-    if [[ "$auth_token" == *$'\r' && "$token_last_two" == "0d0a" ]]; then
-        auth_token="${auth_token%$'\r'}"
-        token_suffix_bytes=2
-    elif (( token_bytes == ${#auth_token} + 1 )) && [[ "$token_last_byte" == "10" ]]; then
-        token_suffix_bytes=1
-    fi
-    (( token_bytes == ${#auth_token} + token_suffix_bytes )) \
-        && (( ${#auth_token} >= 32 && ${#auth_token} <= 256 )) \
-        && [[ "$auth_token" != *[!A-Za-z0-9_-]* ]] \
-        || fail "auth token must be 32-256 base64url characters with at most one terminal LF or CRLF"
-
-    if [[ "$bind_address" != "127.0.0.1" && ${#auth_token} -lt 32 ]]; then
-        fail "a non-loopback listener requires an auth token of at least 32 characters"
-    fi
+    token_owner_uid="$(stat -Lc '%u' "$token_file")"
+    token_mode="$(stat -Lc '%a' "$token_file")"
+    case "$token_mode" in
+        400|600) ;;
+        440)
+            [[ "$token_owner_uid" == "0" ]] \
+                || fail "mode 0440 auth token file must be owned by root (actual uid: ${token_owner_uid})"
+            ;;
+        *)
+            fail "auth token file must have mode 0400, 0600, or root-owned 0440 (actual: ${token_mode})"
+            ;;
+    esac
 fi
 
 [[ "$PGDATA" != *"'"* && "$PGDATA" != *$'\n'* ]] \
@@ -134,7 +121,33 @@ fi
 install -d -o postgres -g postgres -m 0700 "$runtime_directory"
 if (( port != 0 )); then
     umask 077
+    rm -f "$runtime_token"
     install -o postgres -g postgres -m 0600 "$token_file" "$runtime_token"
+    [[ -f "$runtime_token" && ! -L "$runtime_token" ]] \
+        || fail "installed runtime auth token is not a regular file"
+
+    token_bytes="$(stat -c '%s' "$runtime_token")"
+    auth_token="$(<"$runtime_token")"
+    token_suffix_bytes=0
+    token_last_byte="$(tail -c 1 "$runtime_token" | od -An -tu1 | tr -d ' \n')"
+    token_last_two="$(tail -c 2 "$runtime_token" | od -An -tx1 | tr -d ' \n')"
+    if [[ "$auth_token" == *$'\r' && "$token_last_two" == "0d0a" ]]; then
+        auth_token="${auth_token%$'\r'}"
+        token_suffix_bytes=2
+    elif (( token_bytes == ${#auth_token} + 1 )) && [[ "$token_last_byte" == "10" ]]; then
+        token_suffix_bytes=1
+    fi
+    if ! (( token_bytes == ${#auth_token} + token_suffix_bytes )) \
+        || ! (( ${#auth_token} >= 32 && ${#auth_token} <= 256 )) \
+        || [[ "$auth_token" == *[!A-Za-z0-9_-]* ]]; then
+        rm -f "$runtime_token"
+        fail "auth token must be 32-256 base64url characters with at most one terminal LF or CRLF"
+    fi
+
+    if [[ "$bind_address" != "127.0.0.1" && ${#auth_token} -lt 32 ]]; then
+        rm -f "$runtime_token"
+        fail "a non-loopback listener requires an auth token of at least 32 characters"
+    fi
     runtime_token_config="$runtime_token"
 fi
 

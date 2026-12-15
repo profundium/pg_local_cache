@@ -12,18 +12,19 @@ CRUD:app.public.items:{"id":42}
 CRUD:app.public.orders:{"tenant_id":7,"id":42}
 ```
 
-### Ordered batching (`MGET`) without N+1 queries
+### Single-key (`GET`) and ordered batch (`MGET`) lookups
 
-`MGET key [key ...]` returns a RESP2 array with one slot per input key **in exact request order**:
-- Duplicate input keys retain their separate positions in the reply array.
-- Missing rows return RESP nil (`nil` / `null` / `None`), never shifting later indices.
-- Unlike `SELECT ... WHERE id = ANY($1)` (which deduplicates and reorders results unless joined against `WITH ORDINALITY`), `MGET` satisfies GraphQL DataLoader and batch hydration contracts out of the box.
+- `GET key` returns a single RESP2 bulk string (`$<len>\r\n...`) or RESP nil (`$-1\r\n`, including cached negative hits), or `-ERR wrong number of arguments` if arity differs from 1 key.
+- `MGET key [key ...]` returns a RESP2 array with one slot per input key **in exact request order**:
+  - Duplicate input keys retain their separate positions in the reply array.
+  - Missing rows return RESP nil (`nil` / `null` / `None`), never shifting later indices.
+  - Unlike `SELECT ... WHERE id = ANY($1)` (which deduplicates and reorders results unless joined against `WITH ORDINALITY`), `MGET` satisfies GraphQL DataLoader and batch hydration contracts out of the box.
 
 | Bound | Limit | Behavior when exceeded |
 |---|---|---|
 | Keys per `MGET` | `1,024` | `1,025` keys return `ERR MGET accepts at most 1024 keys`; `1,026+` return `ERR invalid argument count`. |
 | Encoded request | `65,536` bytes | Server closes the connection if the request exceeds the input buffer. |
-| Single JSON row | `65,536` bytes | Larger rows cannot be served over RESP; rows `16 KiB`–`65,536 B` bypass the slab cache and stream from PostgreSQL. |
+| Single JSON row | `65,536` bytes | Larger rows cannot be served over RESP; rows `8 KiB`–`65,536 B` bypass the slab cache and stream from PostgreSQL. |
 | Aggregate `MGET` reply | `66,560` bytes | Returns `ERR response exceeds limit` instead of a partial array. Split large-row batches smaller than 1,024 keys. |
 
 ## Authentication and TLS
@@ -155,12 +156,12 @@ client.close()
 | `ERR invalid argument count` | Request reached parser limit (`>= 1,026` keys). |
 | `ERR response exceeds limit` | Aggregate reply exceeded `66,560` bytes; shrink batch size. |
 | `ERR busy: relation locked, retry` | Per-worker deferred-miss queue is full under DDL lock contention; retry with backoff. |
-| `ERR MGET deadline exceeded` | Aggregate `statement_timeout_ms` expired while queued or reading. |
+| `ERR GET deadline exceeded` / `ERR MGET deadline exceeded` | Aggregate `statement_timeout_ms` expired while queued or reading. |
 | `ERR PostgreSQL: …` | SPI execution, lock timeout, or statement timeout error. |
-| `ERR KVik key targets a different database` | Key `<db>` differs from `pg_local_cache.database`. |
-| `ERR unknown KVik table mapping` | Table is not attached via `local_cache.attach_table()`. |
+| `ERR key targets a different database` | Key `<db>` differs from `pg_local_cache.database`. |
+| `ERR unknown table mapping` | Table is not attached via `local_cache.attach_table()`. |
 | `ERR key must use CRUD:database.schema.table:{primary-key-json}` | Fix key prefix or delimiter syntax. |
-| `ERR KVik key must end with a primary-key JSON object` | Primary key must be a JSON object `{"col":val}`. |
+| `ERR key must end with a primary-key JSON object` | Primary key must be a JSON object `{"col":val}`. |
 | `ERR invalid CRUD cache scope` | `INVALIDATE` argument must be `CRUD`, `CRUD:<db>`, `CRUD:<db>.<schema>.<table>`, or a single key. |
 
 RESP workers execute in independent short transactions under `pg_local_cache.role`. Keep SQL transactions, `SELECT ... FOR UPDATE`, and uncommitted read-your-writes on your SQL connection.

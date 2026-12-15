@@ -33,6 +33,26 @@ uint64		deferred_timeouts_total = 0;
 uint64		deferred_rejections_total = 0;
 
 static void close_client(PgLocalCacheClient *client);
+
+static int
+poll_timeout_until(int current_timeout, TimestampTz now, TimestampTz deadline)
+{
+	int64		remaining_us = deadline - now;
+	int64		remaining_ms;
+
+	if (remaining_us <= 0)
+		return 0;
+	remaining_ms = (remaining_us + 999) / 1000;
+	return Min(current_timeout, (int) Min(remaining_ms, INT_MAX));
+}
+
+static TimestampTz
+auth_deadline_for(const PgLocalCacheClient *client)
+{
+	int			timeout_ms = Min(pglc_idle_timeout_ms, PGLC_AUTH_TIMEOUT_MS);
+
+	return client->connected_at + (int64) timeout_ms * 1000;
+}
 static void compact_client_input(PgLocalCacheClient *client);
 static void record_client_output_backpressure(PgLocalCacheClient *client);
 static bool flush_client_output(PgLocalCacheClient *client);
@@ -172,8 +192,10 @@ client_has_tls_input(PgLocalCacheClient *client)
 static TimestampTz
 tls_handshake_deadline(PgLocalCacheClient *client)
 {
+	int			timeout_ms = Min(pglc_idle_timeout_ms, PGLC_HANDSHAKE_TIMEOUT_MS);
+
 	Assert(client->ssl != NULL && !client->tls_ready);
-	return client->tls_accepted_at + (int64) pglc_idle_timeout_ms * 1000;
+	return client->tls_accepted_at + (int64) timeout_ms * 1000;
 }
 
 static void
@@ -221,6 +243,7 @@ drive_tls_handshake(PgLocalCacheClient *client)
 		client->tls_handshake_wait = 0;
 		/* Probe once for application data buffered with the handshake. */
 		client->input_ready = true;
+		client->connected_at = handshake_completed_at;
 		client->last_activity = handshake_completed_at;
 		pg_atomic_fetch_add_u64(&pglc_shared->tls_handshakes, 1);
 		return true;
@@ -345,23 +368,32 @@ run_server(int listener)
 				{
 					TimestampTz deadline =
 						tls_handshake_deadline(&clients[i]);
-					TimestampTz current_time = now;
-					int64		remaining_us;
 
-					if (current_time > deadline)
+					if (now > deadline)
 					{
 						clients[i].tls_skip_shutdown = true;
 						count_tls_handshake_failure(&clients[i]);
 						close_client(&clients[i]);
 						continue;
 					}
-					remaining_us = deadline - current_time;
-					poll_timeout = Min(poll_timeout,
-										 (int) (remaining_us / 1000));
+					poll_timeout = poll_timeout_until(poll_timeout, now,
+													  deadline);
 				}
 				else
 #endif
-				if (TimestampDifferenceExceeds(clients[i].last_activity,
+				if (!clients[i].authenticated)
+				{
+					TimestampTz auth_deadline = auth_deadline_for(&clients[i]);
+
+					if (now > auth_deadline)
+					{
+						close_client(&clients[i]);
+						continue;
+					}
+					poll_timeout = poll_timeout_until(poll_timeout, now,
+													  auth_deadline);
+				}
+				else if (TimestampDifferenceExceeds(clients[i].last_activity,
 										  now,
 										  pglc_idle_timeout_ms))
 				{
@@ -572,6 +604,7 @@ run_server(int listener)
 				clients[slot].input_eof = false;
 				clients[slot].peer_hung_up = false;
 				clients[slot].authentication_failures = 0;
+				clients[slot].connected_at = accepted_at;
 #ifdef USE_OPENSSL
 				clients[slot].last_activity = ssl == NULL ? accepted_at : 0;
 				clients[slot].ssl = ssl;
@@ -767,7 +800,7 @@ run_server(int listener)
 
 PgLocalCacheDeferredResult
 enqueue_deferred_miss(PgLocalCacheClient *client, Size request_length,
-					  TimestampTz deadline)
+					  TimestampTz deadline, bool is_get)
 {
 	PgLocalCacheDeferredMiss *miss;
 	MemoryContext old_context;
@@ -792,6 +825,7 @@ enqueue_deferred_miss(PgLocalCacheClient *client, Size request_length,
 	miss->request_length = request_length;
 	miss->deadline = deadline;
 	miss->mapping_generation = worker_mapping_generation;
+	miss->is_get = is_get;
 	if (deferred_misses_tail == NULL)
 		deferred_misses_head = miss;
 	else
@@ -884,6 +918,7 @@ retry_deferred_misses(void)
 				MemoryContextSwitchTo(command_context);
 			Size		response_length;
 			char	   *response = pglc_resp_error(
+				miss->is_get ? "ERR GET deadline exceeded" :
 				"ERR MGET deadline exceeded", &response_length);
 			bool		queued = queue_response(client, response,
 											 response_length, false);
@@ -1443,7 +1478,7 @@ process_client(PgLocalCacheClient *client, bool retry_tls_read)
 			if (!client->retrying_deferred_miss)
 				pg_atomic_fetch_add_u64(
 					&pglc_shared->stats_shards[worker_slot].client_requests, 1);
-			if (try_fast_mget_hit(client, args, argc))
+			if (try_fast_read_hit(client, args, argc))
 			{
 #ifdef PGLC_TEST_HOOKS
 				client->test_last_request_palloc_count =
@@ -1463,6 +1498,12 @@ process_client(PgLocalCacheClient *client, bool retry_tls_read)
 					return finish_client_turn(client);
 				}
 				continue;
+			}
+			if (!client->authenticated &&
+				GetCurrentTimestamp() > auth_deadline_for(client))
+			{
+				client->input_start = client->used;
+				return false;
 			}
 			previous_context = MemoryContextSwitchTo(command_context);
 			response = execute_command(client, args, argc, consumed,

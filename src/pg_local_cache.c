@@ -7,8 +7,14 @@
 
 #include "access/htup_details.h"
 #include "access/xact.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_extension.h"
+#include "catalog/pg_namespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type_d.h"
+#include "commands/dbcommands.h"
+#include "commands/extension.h"
 #include "commands/trigger.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
@@ -28,6 +34,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
 #include "dirty_key_limit.h"
@@ -93,6 +100,7 @@ static const struct config_enum_entry pglc_tls_protocol_options[] =
 static shmem_request_hook_type previous_shmem_request_hook = NULL;
 #endif
 static shmem_startup_hook_type previous_shmem_startup_hook = NULL;
+static object_access_hook_type previous_object_access_hook = NULL;
 bool		pglc_was_preloaded = false;
 
 
@@ -100,6 +108,8 @@ void		_PG_init(void);
 
 static void pglc_shmem_request(void);
 static void pglc_shmem_startup(void);
+static void pglc_object_access_hook(ObjectAccessType access, Oid classId,
+									Oid objectId, int subId, void *arg);
 static void pglc_validate_startup_limits(void);
 static Size pglc_cache_entries_per_partition(int partitions);
 static int pglc_derive_default_cache_entries(void);
@@ -628,6 +638,7 @@ _PG_init(void)
 
 	pglc_define_gucs();
 	RegisterXactCallback(pglc_xact_callback, NULL);
+	RegisterSubXactCallback(pglc_subxact_callback, NULL);
 	before_shmem_exit(pglc_backend_exit, (Datum) 0);
 
 	if (!process_shared_preload_libraries_in_progress)
@@ -645,6 +656,8 @@ _PG_init(void)
 #endif
 	previous_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook = pglc_shmem_startup;
+	previous_object_access_hook = object_access_hook;
+	object_access_hook = pglc_object_access_hook;
 
 	if (pglc_port == 0)
 		return;
@@ -1065,6 +1078,97 @@ pglc_validate_startup_limits(void)
 							breakdown.layout_overhead, breakdown.total,
 							budget_bytes),
 				 errhint("Lower cache_entries, marker limits, workers, or client slots; or raise memory_budget_mb.")));
+}
+
+static bool
+current_database_matches_pglc_database(void)
+{
+	char	   *db_name;
+	bool		matches;
+
+	if (!OidIsValid(MyDatabaseId) || pglc_database == NULL ||
+		pglc_database[0] == '\0')
+		return false;
+	db_name = get_database_name(MyDatabaseId);
+	if (db_name == NULL)
+		return false;
+	matches = strcmp(db_name, pglc_database) == 0;
+	pfree(db_name);
+	return matches;
+}
+
+static Oid
+extension_schema_oid(Oid ext_oid)
+{
+	HeapTuple	tuple;
+	Oid			schema_oid;
+
+	tuple = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext_oid));
+	if (!HeapTupleIsValid(tuple))
+		return InvalidOid;
+	schema_oid = ((Form_pg_extension) GETSTRUCT(tuple))->extnamespace;
+	ReleaseSysCache(tuple);
+	return schema_oid;
+}
+
+static bool
+is_pglc_dropped_object(Oid classId, Oid objectId)
+{
+	if (!current_database_matches_pglc_database())
+		return false;
+
+	if (classId == ExtensionRelationId)
+	{
+		char	   *ext_name = get_extension_name(objectId);
+		bool		match;
+
+		if (ext_name == NULL)
+			return false;
+		match = strcmp(ext_name, "pg_local_cache") == 0;
+		pfree(ext_name);
+		return match;
+	}
+
+	if (classId == NamespaceRelationId || classId == RelationRelationId)
+	{
+		Oid			ext_oid = get_extension_oid("pg_local_cache", true);
+		Oid			ext_schema;
+
+		if (!OidIsValid(ext_oid))
+			return false;
+		ext_schema = extension_schema_oid(ext_oid);
+		if (!OidIsValid(ext_schema))
+			return false;
+		if (classId == NamespaceRelationId)
+			return objectId == ext_schema;
+		if (get_rel_namespace(objectId) == ext_schema)
+		{
+			char	   *rel_name = get_rel_name(objectId);
+			bool		match;
+
+			if (rel_name == NULL)
+				return false;
+			match = strcmp(rel_name, "mapping") == 0;
+			pfree(rel_name);
+			return match;
+		}
+	}
+
+	return false;
+}
+
+static void
+pglc_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
+						int subId, void *arg)
+{
+	if (previous_object_access_hook != NULL)
+		previous_object_access_hook(access, classId, objectId, subId, arg);
+
+	if (access != OAT_DROP || subId != 0 || pglc_shared == NULL)
+		return;
+
+	if (is_pglc_dropped_object(classId, objectId))
+		pglc_collect_database_drop(MyDatabaseId);
 }
 
 static void

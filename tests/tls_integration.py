@@ -271,6 +271,39 @@ def check_stalled_handshake() -> None:
     finally:
         raw.close()
     wait_for_metric("tls_handshake_failures_total", baseline, timeout=5)
+    check_unauthenticated_slowloris()
+
+
+def check_unauthenticated_slowloris() -> None:
+    sock = connect_tls()
+    try:
+        sock.settimeout(1.0)
+        started = time.monotonic()
+        closed = False
+        for byte in b"*1\r\n$4\r\nPING\r\n":
+            try:
+                sock.sendall(bytes([byte]))
+            except (ssl.SSLError, BrokenPipeError, ConnectionResetError, OSError):
+                closed = True
+                break
+            time.sleep(0.35)
+            if time.monotonic() - started > 4.0:
+                break
+        if not closed:
+            while time.monotonic() - started <= 4.0:
+                try:
+                    reply = sock.recv(64)
+                    if reply == b"":
+                        closed = True
+                        break
+                except (ssl.SSLZeroReturnError, ConnectionResetError, EOFError):
+                    closed = True
+                    break
+                except TimeoutError:
+                    continue
+        assert closed, "unauthenticated trickling client stayed open past auth timeout"
+    finally:
+        sock.close()
 
 
 def check_mtls_rejects_missing_and_wrong() -> None:

@@ -31,7 +31,7 @@ After altering mapped columns or primary keys via DDL, run `SELECT local_cache.r
 Before entering SPI on a miss, the worker requests `AccessShareLock` on the source table with `dontWait`. If another backend holds a conflicting lock (e.g. `ALTER TABLE` or `LOCK TABLE`), the worker releases its load claim, aborts its short transaction, and moves the request into a per-worker deferred-miss queue instead of stalling other clients on the same event loop:
 
 - Capacity: up to `pg_local_cache.max_deferred_misses` requests per worker (default `8`, range `1`–`64`), capped at **512 KiB** of retained input bytes per worker, at most one deferred request per client. Overflow returns `-ERR busy: relation locked, retry`.
-- Deadlines: Queue time counts against the request's `statement_timeout_ms` deadline; expiration returns `-ERR MGET deadline exceeded`.
+- Deadlines: Queue time counts against the request's `statement_timeout_ms` deadline; expiration returns `-ERR GET deadline exceeded` or `-ERR MGET deadline exceeded`.
 - Scope: Only the initial relation `AccessShareLock` is deferred. Downstream catalog locks or conflicting concurrent writes during SPI remain bounded by `lock_timeout_ms` and `statement_timeout_ms`.
 
 ## Transaction consistency
@@ -51,7 +51,7 @@ See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write
 At postmaster startup, `pg_local_cache` preallocates all descriptors, hash buckets, dirty markers, and worker/client structures inside `pg_local_cache.memory_budget_mb` (default `384` MiB). Admission failures and evictions never allocate beyond that budget; uncached rows fall back to PostgreSQL.
 
 - **Descriptors vs arena bytes**: `cache_entries` (default `262144`) bounds descriptor structs (`<= 128 B` each), reserving at least half of `memory_budget_mb` for 64 KiB slab pages (block classes `256 B` through `16 KiB`). Negative hits store keys only.
-- **Payload size split**: Rows whose serialized JSON fits within **16 KiB** can live in the slab arena; rows between `16 KiB` and **65,536 bytes** bypass shared cache and stream directly from PostgreSQL over RESP.
+- **Payload size split**: Rows whose encoded payload fits within **8 KiB** (`8,156` bytes of serialized JSON plus a 36-byte payload header; entries whose `key + value` exceeds `8 KiB` use the `16 KiB` slab class) live in the slab arena; larger rows up to **65,536 bytes** bypass shared cache and stream directly from PostgreSQL over RESP.
 - **Partitioning**: `lock_partitions` (default `64`, power of two `16`–`256`) splits locks, open-addressed indexes (`64` max probes), dirty markers, and arenas. Small budgets scale partitions down toward 32 descriptors/partition with a 16-partition floor.
 - **Automatic dirty-marker sizing (`-1`)**: `min(16384, max(1024, floor(cache_entries / 4)))` entries and `min(16, max(1, floor(memory_budget_mb / 25)))` MiB of marker key memory.
 

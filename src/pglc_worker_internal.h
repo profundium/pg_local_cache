@@ -34,6 +34,8 @@ extern uint64 pglc_test_end_request_palloc_count(bool complete_request);
 #define PGLC_MAX_LOAD_RETRIES 3
 #define PGLC_DEFERRED_REQUEST_BYTES_MAX (512 * 1024)
 #define PGLC_DEFERRED_RETRIES_PER_TURN 8
+#define PGLC_HANDSHAKE_TIMEOUT_MS 10000
+#define PGLC_AUTH_TIMEOUT_MS 10000
 
 typedef struct PgLocalCacheDeferredMiss PgLocalCacheDeferredMiss;
 
@@ -61,6 +63,7 @@ typedef struct PgLocalCacheClient
 	uint64		test_last_request_palloc_count;
 #endif
 	TimestampTz last_activity;
+	TimestampTz connected_at;
 #ifdef USE_OPENSSL
 	SSL		   *ssl;
 	bool		tls_ready;
@@ -86,6 +89,7 @@ struct PgLocalCacheDeferredMiss
 	Size		request_length;
 	TimestampTz deadline;
 	uint64		mapping_generation;
+	bool		is_get;
 };
 
 typedef enum PgLocalCacheDeferredResult
@@ -119,7 +123,8 @@ extern void worker_process_config_reload(void);
 /* Network I/O loop & deferred miss queue (worker_io.c) */
 extern void run_server(int listener);
 extern PgLocalCacheDeferredResult enqueue_deferred_miss(
-	PgLocalCacheClient *client, Size request_length, TimestampTz deadline);
+	PgLocalCacheClient *client, Size request_length, TimestampTz deadline,
+	bool is_get);
 
 /* Command execution, fast path & SPI (worker_cmd.c) */
 extern char *execute_command(PgLocalCacheClient *client,
@@ -129,7 +134,7 @@ extern char *execute_command(PgLocalCacheClient *client,
 extern bool canonicalize_key(PgLocalCacheMapping *mapping, const char *raw_key,
 							 Datum *key_values, char **canonical,
 							 char **error);
-extern bool try_fast_mget_hit(PgLocalCacheClient *client,
+extern bool try_fast_read_hit(PgLocalCacheClient *client,
 							  PgLocalCacheRespArg *args, int argc);
 extern void abort_spi_transaction(MemoryContext caller_context);
 extern MemoryContext begin_spi_transaction(int statement_timeout_ms);

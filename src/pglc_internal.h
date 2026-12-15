@@ -88,6 +88,7 @@ extern PgLocalCacheRelationState *get_relation_state(Oid database_oid,
 													 const char *nspace,
 													 bool create);
 extern void release_relation_identity_pin(PgLocalCacheRelationState *state);
+extern void pglc_cache_forget_database_relations_locked(Oid database_oid);
 extern bool cache_entry_is_current_slot_locked(PgLocalCacheCacheEntry *entry);
 extern void advance_global_version_locked(void);
 extern uint64 next_entry_generation(uint32 partition);
@@ -118,7 +119,10 @@ extern void pglc_collect_relation(Oid database_oid, Oid relation_oid,
 extern void pglc_collect_forget_relation(Oid database_oid, Oid relation_oid,
 										 const char *nspace);
 extern void pglc_collect_global(bool bump_config);
+extern void pglc_collect_database_drop(Oid database_oid);
 extern void pglc_xact_callback(XactEvent event, void *arg);
+extern void pglc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+								  SubTransactionId parentSubid, void *arg);
 extern void pglc_backend_exit(int code, Datum arg);
 
 #ifdef PGLC_TEST_HOOKS
