@@ -261,210 +261,509 @@ drive_tls_handshake(PgLocalCacheClient *client)
 }
 #endif
 
+typedef struct PgLocalCacheServer
+{
+	int			listener;
+	PgLocalCacheClient *clients;
+	int			client_slots;
+	int			next_ready_client;
+	struct pollfd *poll_fds;
+	int		   *poll_to_client;
+	int			poll_count;
+	int			poll_timeout;
+} PgLocalCacheServer;
+
+static void
+process_ready_clients(PgLocalCacheServer *server)
+{
+	PgLocalCacheClient *clients = server->clients;
+	int			client_slots = server->client_slots;
+	int			ready_scan_start = server->next_ready_client;
+	int			ready_clients_processed = 0;
+	int			step;
+
+	/* Buffered requests need a turn even without another socket event. */
+	for (step = 0; step < client_slots; step++)
+	{
+		int			client_index =
+			(ready_scan_start + step) % client_slots;
+		PgLocalCacheClient *client = &clients[client_index];
+#ifdef USE_OPENSSL
+		bool		buffered_tls_input = client_has_tls_input(client);
+#else
+		bool		buffered_tls_input = false;
+#endif
+
+		if (client->fd < 0 ||
+			(!client->input_ready && !buffered_tls_input) ||
+			client->output_sent < client->output_used)
+			continue;
+#ifdef USE_OPENSSL
+		Assert(client->tls_handshake_wait == 0 ||
+			   client->tls_handshake_wait == POLLIN ||
+			   client->tls_handshake_wait == POLLOUT);
+		Assert(client->tls_read_wait == 0 ||
+			   client->tls_read_wait == POLLIN ||
+			   client->tls_read_wait == POLLOUT);
+		Assert(client->tls_write_wait == 0 ||
+			   client->tls_write_wait == POLLIN ||
+			   client->tls_write_wait == POLLOUT);
+		if (client->tls_handshake_wait != 0 ||
+			client->tls_write_wait != 0 ||
+			(client->tls_read_wait != 0 && !client->input_ready))
+			continue;
+#endif
+		client->input_ready = false;
+		if (!process_client(client, false))
+			close_client(client);
+		server->next_ready_client = (client_index + 1) % client_slots;
+		if (++ready_clients_processed >= PGLC_READY_CLIENTS_PER_TURN)
+			break;
+	}
+	if (ready_clients_processed == 0)
+		server->next_ready_client = (ready_scan_start + 1) % client_slots;
+	refresh_client_read_activity(clients, client_slots);
+	flush_ready_client_outputs(clients, client_slots);
+}
+
+static bool
+check_client_deadlines(PgLocalCacheClient *client, TimestampTz now,
+					   int *poll_timeout)
+{
+#ifdef USE_OPENSSL
+	if (client->ssl != NULL && !client->tls_ready)
+	{
+		TimestampTz deadline = tls_handshake_deadline(client);
+
+		if (now > deadline)
+		{
+			client->tls_skip_shutdown = true;
+			count_tls_handshake_failure(client);
+			close_client(client);
+			return false;
+		}
+		*poll_timeout = poll_timeout_until(*poll_timeout, now, deadline);
+		return true;
+	}
+#endif
+	if (!client->authenticated)
+	{
+		TimestampTz deadline = auth_deadline_for(client);
+
+		if (now > deadline)
+		{
+			close_client(client);
+			return false;
+		}
+		*poll_timeout = poll_timeout_until(*poll_timeout, now, deadline);
+		return true;
+	}
+	if (!TimestampDifferenceExceeds(client->last_activity, now,
+									pglc_idle_timeout_ms))
+		return true;
+	if (client->output_sent < client->output_used)
+		pg_atomic_fetch_add_u64(&pglc_shared->slow_client_drops, 1);
+	close_client(client);
+	return false;
+}
+
+#ifdef USE_OPENSSL
+static short
+tls_client_poll_events(PgLocalCacheClient *client)
+{
+	short		events;
+
+	Assert(client->tls_read_wait == 0 ||
+		   client->tls_read_wait == POLLIN ||
+		   client->tls_read_wait == POLLOUT);
+	Assert(client->tls_write_wait == 0 ||
+		   client->tls_write_wait == POLLIN ||
+		   client->tls_write_wait == POLLOUT);
+	if (!client->tls_ready)
+		return client->tls_handshake_wait != 0 ?
+			client->tls_handshake_wait : POLLIN;
+
+	events = client->tls_write_wait | client->tls_read_wait;
+	if (client->output_sent < client->output_used && client->tls_write_wait == 0)
+		events |= POLLOUT;
+	if (client->tls_read_wait == 0 &&
+		client->output_sent == client->output_used &&
+		client->used < PGLC_REQUEST_MAX && !client->input_eof)
+		events |= POLLIN;
+	return events;
+}
+#endif
+
+static void
+build_client_poll_fds(PgLocalCacheServer *server, TimestampTz now)
+{
+	struct pollfd *poll_fds = server->poll_fds;
+	bool		have_buffered_ready = false;
+	int			i;
+
+	server->poll_count = 1;
+	poll_fds[0].fd = server->listener;
+	poll_fds[0].events = POLLIN;
+	poll_fds[0].revents = 0;
+	server->poll_to_client[0] = -1;
+
+	for (i = 0; i < server->client_slots; i++)
+	{
+		PgLocalCacheClient *client = &server->clients[i];
+		struct pollfd *poll_fd = &poll_fds[server->poll_count];
+
+		if (client->fd < 0 ||
+			!check_client_deadlines(client, now, &server->poll_timeout))
+			continue;
+		poll_fd->fd = client->fd;
+#ifdef USE_OPENSSL
+		if (client->ssl != NULL)
+			poll_fd->events = tls_client_poll_events(client);
+		else
+#endif
+			poll_fd->events = (client->output_sent < client->output_used) ?
+				POLLOUT :
+				(client->used < PGLC_REQUEST_MAX && !client->input_eof ? POLLIN : 0);
+
+		if ((client->input_ready
+#ifdef USE_OPENSSL
+			 || client_has_tls_input(client)
+#endif
+			) &&
+			client->output_sent == client->output_used
+#ifdef USE_OPENSSL
+			&& client->tls_handshake_wait == 0 && client->tls_write_wait == 0
+			&& (client->tls_read_wait == 0 || client->input_ready)
+#endif
+			)
+			have_buffered_ready = true;
+		if (poll_fd->events == 0)
+			continue;
+		poll_fd->revents = 0;
+		server->poll_to_client[server->poll_count++] = i;
+	}
+	if (have_buffered_ready)
+		server->poll_timeout = 0;
+}
+
+static void
+reject_accepted_client(int client_fd)
+{
+	pg_atomic_fetch_add_u64(
+		&pglc_shared->rejected_connections, 1);
+	pglc_release_clients(1);
+	worker_client_reservations--;
+	close(client_fd);
+}
+
+static void
+init_accepted_client(PgLocalCacheClient *client, int client_fd)
+{
+	int			flags;
+	int			enabled = 1;
+	TimestampTz accepted_at = worker_turn_timestamp;
+#ifdef USE_OPENSSL
+	SSL		   *ssl = NULL;
+#endif
+
+	if (!pglc_try_reserve_client())
+	{
+		close(client_fd);
+		return;
+	}
+	worker_client_reservations++;
+
+	flags = fcntl(client_fd, F_GETFL, 0);
+	if (flags < 0 ||
+		fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+		setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
+				   &enabled, sizeof(enabled)) < 0 ||
+		setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE,
+				   &enabled, sizeof(enabled)) < 0)
+	{
+		reject_accepted_client(client_fd);
+		return;
+	}
+#ifdef USE_OPENSSL
+	if (pglc_tls)
+	{
+		ERR_clear_error();
+		ssl = SSL_new(worker_ssl_ctx);
+		if (ssl == NULL || SSL_set_fd(ssl, client_fd) != 1)
+		{
+			if (ssl != NULL)
+				SSL_free(ssl);
+			reject_accepted_client(client_fd);
+			return;
+		}
+		SSL_set_accept_state(ssl);
+		SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+	}
+#endif
+
+	client->input = MemoryContextAlloc(
+		TopMemoryContext, PGLC_REQUEST_MAX);
+	client->output = MemoryContextAlloc(
+		TopMemoryContext, PGLC_OUTPUT_BUFFER_MAX);
+	client->fd = client_fd;
+	client->input_start = 0;
+	client->used = 0;
+	client->output_used = 0;
+	client->output_sent = 0;
+	client->close_after_flush = false;
+	client->input_ready = false;
+	client->read_activity_pending = false;
+	client->output_ready = false;
+	client->output_backpressure_reported = false;
+	client->input_eof = false;
+	client->peer_hung_up = false;
+	client->authentication_failures = 0;
+	client->connected_at = accepted_at;
+#ifdef USE_OPENSSL
+	client->last_activity = ssl == NULL ? accepted_at : 0;
+	client->ssl = ssl;
+	client->tls_ready = ssl == NULL;
+	client->tls_accepted_at = ssl != NULL ?
+		accepted_at : 0;
+	client->tls_skip_shutdown = false;
+	client->tls_handshake_failure_counted = false;
+	client->tls_handshake_wait =
+		ssl == NULL ? 0 : POLLIN;
+	client->tls_read_wait = 0;
+	client->tls_write_wait = 0;
+	client->tls_write_retry_offset = 0;
+	client->tls_write_retry_length = 0;
+#else
+	client->last_activity = accepted_at;
+#endif
+	client->authenticated =
+		worker_auth_token == NULL || worker_auth_token[0] == '\0';
+#ifdef PGLC_TEST_HOOKS
+	client->test_last_request_palloc_count = 0;
+#endif
+	pg_atomic_fetch_add_u64(&pglc_shared->client_connects, 1);
+}
+
+static void
+accept_pending_clients(PgLocalCacheServer *server)
+{
+	int			accepted = 0;
+
+	while (accepted++ < 32)
+	{
+		int			client_fd;
+		int			slot;
+
+		client_fd = accept(server->listener, NULL, NULL);
+		if (client_fd < 0)
+		{
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == EINTR)
+				continue;
+			ereport(LOG,
+					(errcode_for_socket_access(),
+					 errmsg("pg_local_cache accept failed: %m")));
+			break;
+		}
+
+		for (slot = 0; slot < server->client_slots; slot++)
+		{
+			if (server->clients[slot].fd < 0)
+				break;
+		}
+		if (slot == server->client_slots)
+		{
+			pglc_note_client_limit_rejection();
+			close(client_fd);
+			continue;
+		}
+		init_accepted_client(&server->clients[slot], client_fd);
+	}
+}
+
+#ifdef USE_OPENSSL
+static bool
+flush_tls_client_event(PgLocalCacheClient *client)
+{
+	if (!flush_client_output(client))
+		return false;
+	if (client->output_sent != client->output_used)
+		return true;
+	if (client->close_after_flush)
+		return false;
+	if (client->input_start < client->used || client->input_eof)
+		client->input_ready = true;
+	return true;
+}
+
+static bool
+tls_client_has_pending_io(const PgLocalCacheClient *client)
+{
+	return client->tls_read_wait != 0 || client->tls_write_wait != 0 ||
+		client->output_sent < client->output_used;
+}
+
+static void
+handle_tls_client_event(PgLocalCacheClient *client, short revents)
+{
+	bool		read_retry_ready;
+	bool		write_retry_ready;
+
+	Assert(client->tls_read_wait == 0 ||
+		   client->tls_read_wait == POLLIN ||
+		   client->tls_read_wait == POLLOUT);
+	Assert(client->tls_write_wait == 0 ||
+		   client->tls_write_wait == POLLIN ||
+		   client->tls_write_wait == POLLOUT);
+	if (!client->tls_ready)
+	{
+		short		required_event = client->tls_handshake_wait != 0 ?
+			client->tls_handshake_wait : POLLIN;
+		bool		operation_ok = true;
+
+		if (revents & (required_event | POLLHUP))
+			operation_ok = drive_tls_handshake(client);
+		if (!operation_ok || (revents & POLLHUP))
+		{
+			client->tls_skip_shutdown = true;
+			close_client(client);
+		}
+		return;
+	}
+
+	read_retry_ready = client->tls_read_wait != 0 &&
+		(revents & client->tls_read_wait) != 0;
+	write_retry_ready = client->tls_write_wait != 0 &&
+		(revents & client->tls_write_wait) != 0;
+	if (write_retry_ready && !flush_tls_client_event(client))
+	{
+		close_client(client);
+		return;
+	}
+	if (read_retry_ready && client->fd >= 0 && !process_client(client, true))
+	{
+		close_client(client);
+		return;
+	}
+	if (client->fd < 0)
+		return;
+
+	if (client->output_sent < client->output_used &&
+		client->tls_write_wait == 0 && (revents & POLLOUT) &&
+		!flush_tls_client_event(client))
+	{
+		close_client(client);
+		return;
+	}
+	if (client->fd >= 0 && client->output_sent == client->output_used &&
+		client->tls_read_wait == 0 && (revents & POLLIN) &&
+		!process_client(client, false))
+		close_client(client);
+	if (client->fd < 0 || !(revents & POLLHUP))
+		return;
+
+	if (!(revents & POLLIN) && !tls_client_has_pending_io(client))
+	{
+		if (!process_client(client, false))
+		{
+			close_client(client);
+			return;
+		}
+		if (client->fd < 0)
+			return;
+	}
+	if (tls_client_has_pending_io(client))
+	{
+		client->tls_skip_shutdown = true;
+		close_client(client);
+		return;
+	}
+	client->input_ready = true;
+}
+#endif
+
+static void
+dispatch_poll_events(PgLocalCacheServer *server)
+{
+	int			i;
+
+	if (server->poll_fds[0].revents & POLLIN)
+		accept_pending_clients(server);
+
+	for (i = 1; i < server->poll_count; i++)
+	{
+		int			client_index = server->poll_to_client[i];
+		short		revents = server->poll_fds[i].revents;
+		PgLocalCacheClient *client;
+
+		if (client_index < 0)
+			continue;
+		client = &server->clients[client_index];
+		if (client->fd < 0)
+			continue;
+		if (revents & (POLLERR | POLLNVAL))
+		{
+#ifdef USE_OPENSSL
+			client->tls_skip_shutdown = true;
+#endif
+			close_client(client);
+			continue;
+		}
+#ifdef USE_OPENSSL
+		if (client->ssl != NULL)
+		{
+			handle_tls_client_event(client, revents);
+			continue;
+		}
+#endif
+		if (revents & POLLOUT)
+			client->output_ready = true;
+		if ((revents & POLLIN) && !process_client(client, false))
+			close_client(client);
+		if (client->fd >= 0 && (revents & POLLHUP))
+			client->peer_hung_up = true;
+	}
+	refresh_client_read_activity(server->clients, server->client_slots);
+	flush_ready_client_outputs(server->clients, server->client_slots);
+}
+
 void
 run_server(int listener)
 {
-	PgLocalCacheClient *clients;
-	struct pollfd *poll_fds;
-	int		   *poll_to_client;
-	int			client_slots = pglc_max_clients_per_worker;
-	int			next_ready_client = 0;
+	PgLocalCacheServer server;
 	int			i;
 
-	/*
-	 * Each client owns a bounded 64 KiB request buffer.  Keep the client
-	 * array out of the background worker's small process stack.
-	 */
-	clients = MemoryContextAllocZero(TopMemoryContext,
-									 sizeof(PgLocalCacheClient) *
-									 client_slots);
-	poll_fds = MemoryContextAlloc(TopMemoryContext,
-								  sizeof(struct pollfd) * (client_slots + 1));
-	poll_to_client = MemoryContextAlloc(TopMemoryContext,
-									   sizeof(int) * (client_slots + 1));
-	for (i = 0; i < client_slots; i++)
-		clients[i].fd = -1;
+	server.listener = listener;
+	server.client_slots = pglc_max_clients_per_worker;
+	server.next_ready_client = 0;
+
+	/* Keep the per-client array off the worker's small process stack. */
+	server.clients = MemoryContextAllocZero(TopMemoryContext,
+											sizeof(PgLocalCacheClient) *
+											server.client_slots);
+	server.poll_fds = MemoryContextAlloc(TopMemoryContext,
+										 sizeof(struct pollfd) * (server.client_slots + 1));
+	server.poll_to_client = MemoryContextAlloc(TopMemoryContext,
+											   sizeof(int) * (server.client_slots + 1));
+	for (i = 0; i < server.client_slots; i++)
+		server.clients[i].fd = -1;
 
 	for (;;)
 	{
-		bool		have_buffered_ready = false;
-		int			poll_timeout = 250;
-		int			poll_count = 1;
 		int			poll_result;
-		int			ready_clients_processed = 0;
-		int			ready_scan_start = next_ready_client;
 		int			latch_result;
-		int			step;
 		TimestampTz now = GetCurrentTimestamp();
 
 		worker_turn_timestamp = now;
-
 		worker_process_config_reload();
 		maybe_reload_mappings();
 		retry_deferred_misses();
-		poll_timeout = deferred_miss_poll_timeout(poll_timeout);
+		server.poll_timeout = deferred_miss_poll_timeout(250);
+		process_ready_clients(&server);
+		build_client_poll_fds(&server, now);
 
-		/*
-		 * A fairness yield leaves complete requests in the client buffer.  Give
-		 * a bounded round-robin set of runnable clients one turn before waiting
-		 * for more socket events; TCP does not generate another POLLIN edge for
-		 * bytes which are already in userspace.
-		 */
-		for (step = 0; step < client_slots; step++)
-		{
-			int			client_index =
-				(ready_scan_start + step) % client_slots;
-			PgLocalCacheClient *client = &clients[client_index];
-#ifdef USE_OPENSSL
-			bool		buffered_tls_input = client_has_tls_input(client);
-#else
-			bool		buffered_tls_input = false;
-#endif
-
-			if (client->fd < 0 ||
-				(!client->input_ready && !buffered_tls_input) ||
-				client->output_sent < client->output_used)
-				continue;
-#ifdef USE_OPENSSL
-			Assert(client->tls_handshake_wait == 0 ||
-				   client->tls_handshake_wait == POLLIN ||
-				   client->tls_handshake_wait == POLLOUT);
-			Assert(client->tls_read_wait == 0 ||
-				   client->tls_read_wait == POLLIN ||
-				   client->tls_read_wait == POLLOUT);
-			Assert(client->tls_write_wait == 0 ||
-				   client->tls_write_wait == POLLIN ||
-				   client->tls_write_wait == POLLOUT);
-			if (client->tls_handshake_wait != 0 ||
-				client->tls_write_wait != 0 ||
-				(client->tls_read_wait != 0 && !client->input_ready))
-				continue;
-#endif
-			client->input_ready = false;
-			if (!process_client(client, false))
-				close_client(client);
-			next_ready_client =
-				(client_index + 1) % client_slots;
-			if (++ready_clients_processed >= PGLC_READY_CLIENTS_PER_TURN)
-				break;
-		}
-		if (ready_clients_processed == 0)
-			next_ready_client =
-				(next_ready_client + 1) % client_slots;
-		refresh_client_read_activity(clients, client_slots);
-		flush_ready_client_outputs(clients, client_slots);
-
-		poll_fds[0].fd = listener;
-		poll_fds[0].events = POLLIN;
-		poll_fds[0].revents = 0;
-		poll_to_client[0] = -1;
-
-		for (i = 0; i < client_slots; i++)
-		{
-			if (clients[i].fd >= 0)
-			{
-#ifdef USE_OPENSSL
-				if (clients[i].ssl != NULL && !clients[i].tls_ready)
-				{
-					TimestampTz deadline =
-						tls_handshake_deadline(&clients[i]);
-
-					if (now > deadline)
-					{
-						clients[i].tls_skip_shutdown = true;
-						count_tls_handshake_failure(&clients[i]);
-						close_client(&clients[i]);
-						continue;
-					}
-					poll_timeout = poll_timeout_until(poll_timeout, now,
-													  deadline);
-				}
-				else
-#endif
-				if (!clients[i].authenticated)
-				{
-					TimestampTz auth_deadline = auth_deadline_for(&clients[i]);
-
-					if (now > auth_deadline)
-					{
-						close_client(&clients[i]);
-						continue;
-					}
-					poll_timeout = poll_timeout_until(poll_timeout, now,
-													  auth_deadline);
-				}
-				else if (TimestampDifferenceExceeds(clients[i].last_activity,
-										  now,
-										  pglc_idle_timeout_ms))
-				{
-					if (clients[i].output_sent < clients[i].output_used)
-						pg_atomic_fetch_add_u64(
-							&pglc_shared->slow_client_drops, 1);
-					close_client(&clients[i]);
-					continue;
-				}
-				poll_fds[poll_count].fd = clients[i].fd;
-#ifdef USE_OPENSSL
-				if (clients[i].ssl != NULL)
-				{
-					poll_fds[poll_count].events = 0;
-					Assert(clients[i].tls_read_wait == 0 ||
-						   clients[i].tls_read_wait == POLLIN ||
-						   clients[i].tls_read_wait == POLLOUT);
-					Assert(clients[i].tls_write_wait == 0 ||
-						   clients[i].tls_write_wait == POLLIN ||
-						   clients[i].tls_write_wait == POLLOUT);
-					if (!clients[i].tls_ready)
-						poll_fds[poll_count].events =
-							clients[i].tls_handshake_wait != 0 ?
-							clients[i].tls_handshake_wait : POLLIN;
-					else
-					{
-						if (clients[i].output_sent < clients[i].output_used &&
-							clients[i].tls_write_wait == 0)
-							poll_fds[poll_count].events |= POLLOUT;
-						poll_fds[poll_count].events |=
-							clients[i].tls_write_wait |
-							clients[i].tls_read_wait;
-						if (clients[i].tls_read_wait == 0 &&
-							clients[i].output_sent == clients[i].output_used &&
-							clients[i].used < PGLC_REQUEST_MAX &&
-							!clients[i].input_eof)
-							poll_fds[poll_count].events |= POLLIN;
-					}
-				}
-				else
-#endif
-				poll_fds[poll_count].events =
-					(clients[i].output_sent < clients[i].output_used) ?
-					POLLOUT :
-					(clients[i].used < PGLC_REQUEST_MAX &&
-					 !clients[i].input_eof ? POLLIN : 0);
-				if ((clients[i].input_ready
-#ifdef USE_OPENSSL
-					 || client_has_tls_input(&clients[i])
-#endif
-					) &&
-					clients[i].output_sent == clients[i].output_used)
-				{
-#ifdef USE_OPENSSL
-					if (clients[i].tls_handshake_wait == 0 &&
-						clients[i].tls_write_wait == 0 &&
-						(clients[i].tls_read_wait == 0 ||
-						 clients[i].input_ready))
-#endif
-						have_buffered_ready = true;
-				}
-				if (poll_fds[poll_count].events == 0)
-					continue;
-				poll_fds[poll_count].revents = 0;
-				poll_to_client[poll_count] = i;
-				poll_count++;
-			}
-		}
-
-		poll_result = poll(poll_fds, poll_count,
-						   have_buffered_ready ? 0 : poll_timeout);
+		poll_result = poll(server.poll_fds, server.poll_count, server.poll_timeout);
 		if (poll_result < 0 && errno != EINTR)
 			ereport(LOG,
 					(errcode_for_socket_access(),
@@ -492,310 +791,14 @@ run_server(int listener)
 		if (poll_result <= 0)
 			continue;
 		worker_turn_timestamp = GetCurrentTimestamp();
-
-		if (poll_fds[0].revents & POLLIN)
-		{
-			int			accepted = 0;
-
-			while (accepted++ < 32)
-			{
-				int			client_fd;
-				int			slot = -1;
-				int			flags;
-				int			enabled = 1;
-				TimestampTz accepted_at;
-#ifdef USE_OPENSSL
-				SSL		   *ssl = NULL;
-#endif
-
-				client_fd = accept(listener, NULL, NULL);
-				if (client_fd < 0)
-				{
-					if (errno == EAGAIN || errno == EWOULDBLOCK)
-						break;
-					if (errno == EINTR)
-						continue;
-					ereport(LOG,
-							(errcode_for_socket_access(),
-							 errmsg("pg_local_cache accept failed: %m")));
-					break;
-				}
-				accepted_at = worker_turn_timestamp;
-
-				for (i = 0; i < client_slots; i++)
-				{
-					if (clients[i].fd < 0)
-					{
-						slot = i;
-						break;
-					}
-				}
-				if (slot < 0)
-				{
-					pglc_note_client_limit_rejection();
-					close(client_fd);
-					continue;
-				}
-				if (!pglc_try_reserve_client())
-				{
-					close(client_fd);
-					continue;
-				}
-				worker_client_reservations++;
-
-				flags = fcntl(client_fd, F_GETFL, 0);
-				if (flags < 0 ||
-					fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) < 0)
-				{
-					pg_atomic_fetch_add_u64(
-						&pglc_shared->rejected_connections, 1);
-					pglc_release_clients(1);
-					worker_client_reservations--;
-					close(client_fd);
-					continue;
-				}
-				if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
-							   &enabled, sizeof(enabled)) < 0 ||
-					setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE,
-							   &enabled, sizeof(enabled)) < 0)
-				{
-					pg_atomic_fetch_add_u64(
-						&pglc_shared->rejected_connections, 1);
-					pglc_release_clients(1);
-					worker_client_reservations--;
-					close(client_fd);
-					continue;
-				}
-#ifdef USE_OPENSSL
-				if (pglc_tls)
-				{
-					ERR_clear_error();
-					ssl = SSL_new(worker_ssl_ctx);
-					if (ssl == NULL || SSL_set_fd(ssl, client_fd) != 1)
-					{
-						if (ssl != NULL)
-							SSL_free(ssl);
-						pg_atomic_fetch_add_u64(
-							&pglc_shared->rejected_connections, 1);
-						pglc_release_clients(1);
-						worker_client_reservations--;
-						close(client_fd);
-						continue;
-					}
-					SSL_set_accept_state(ssl);
-					SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
-				}
-#endif
-
-				clients[slot].input = MemoryContextAlloc(
-					TopMemoryContext, PGLC_REQUEST_MAX);
-				clients[slot].output = MemoryContextAlloc(
-					TopMemoryContext, PGLC_OUTPUT_BUFFER_MAX);
-				clients[slot].fd = client_fd;
-				clients[slot].input_start = 0;
-				clients[slot].used = 0;
-				clients[slot].output_used = 0;
-				clients[slot].output_sent = 0;
-				clients[slot].close_after_flush = false;
-				clients[slot].input_ready = false;
-				clients[slot].read_activity_pending = false;
-				clients[slot].output_ready = false;
-				clients[slot].output_backpressure_reported = false;
-				clients[slot].input_eof = false;
-				clients[slot].peer_hung_up = false;
-				clients[slot].authentication_failures = 0;
-				clients[slot].connected_at = accepted_at;
-#ifdef USE_OPENSSL
-				clients[slot].last_activity = ssl == NULL ? accepted_at : 0;
-				clients[slot].ssl = ssl;
-				clients[slot].tls_ready = ssl == NULL;
-				clients[slot].tls_accepted_at = ssl != NULL ?
-					accepted_at : 0;
-				clients[slot].tls_skip_shutdown = false;
-				clients[slot].tls_handshake_failure_counted = false;
-				clients[slot].tls_handshake_wait =
-					ssl == NULL ? 0 : POLLIN;
-				clients[slot].tls_read_wait = 0;
-				clients[slot].tls_write_wait = 0;
-				clients[slot].tls_write_retry_offset = 0;
-				clients[slot].tls_write_retry_length = 0;
-#else
-				clients[slot].last_activity = accepted_at;
-#endif
-				clients[slot].authenticated =
-					worker_auth_token == NULL || worker_auth_token[0] == '\0';
-#ifdef PGLC_TEST_HOOKS
-				clients[slot].test_last_request_palloc_count = 0;
-#endif
-				pg_atomic_fetch_add_u64(&pglc_shared->client_connects, 1);
-			}
-		}
-
-		for (i = 1; i < poll_count; i++)
-		{
-			int			client_index = poll_to_client[i];
-
-			if (client_index < 0 || clients[client_index].fd < 0)
-				continue;
-			if (poll_fds[i].revents & (POLLERR | POLLNVAL))
-			{
-#ifdef USE_OPENSSL
-				clients[client_index].tls_skip_shutdown = true;
-#endif
-				close_client(&clients[client_index]);
-				continue;
-			}
-#ifdef USE_OPENSSL
-			if (clients[client_index].ssl != NULL)
-			{
-				short		revents = poll_fds[i].revents;
-				bool		operation_ok = true;
-				bool		read_retry_ready;
-				bool		write_retry_ready;
-
-				Assert(clients[client_index].tls_read_wait == 0 ||
-					   clients[client_index].tls_read_wait == POLLIN ||
-					   clients[client_index].tls_read_wait == POLLOUT);
-				Assert(clients[client_index].tls_write_wait == 0 ||
-					   clients[client_index].tls_write_wait == POLLIN ||
-					   clients[client_index].tls_write_wait == POLLOUT);
-				if (!clients[client_index].tls_ready)
-				{
-					short		required_event =
-						clients[client_index].tls_handshake_wait != 0 ?
-						clients[client_index].tls_handshake_wait : POLLIN;
-
-					if (revents & (required_event | POLLHUP))
-						operation_ok =
-							drive_tls_handshake(&clients[client_index]);
-					if (!operation_ok || (revents & POLLHUP))
-					{
-						clients[client_index].tls_skip_shutdown = true;
-						close_client(&clients[client_index]);
-					}
-					continue;
-				}
-
-				read_retry_ready =
-					clients[client_index].tls_read_wait != 0 &&
-					(revents & clients[client_index].tls_read_wait) != 0;
-				write_retry_ready =
-					clients[client_index].tls_write_wait != 0 &&
-					(revents & clients[client_index].tls_write_wait) != 0;
-				if (write_retry_ready)
-				{
-					operation_ok = flush_client_output(&clients[client_index]);
-					if (operation_ok && clients[client_index].close_after_flush &&
-						clients[client_index].output_sent ==
-						clients[client_index].output_used)
-						operation_ok = false;
-					if (operation_ok &&
-						clients[client_index].output_sent ==
-						clients[client_index].output_used &&
-						(clients[client_index].input_start <
-						 clients[client_index].used ||
-						 clients[client_index].input_eof))
-						clients[client_index].input_ready = true;
-				}
-				if (operation_ok && read_retry_ready &&
-					clients[client_index].fd >= 0)
-					operation_ok =
-						process_client(&clients[client_index], true);
-				if (!operation_ok)
-				{
-					close_client(&clients[client_index]);
-					continue;
-				}
-				if (clients[client_index].fd < 0)
-					continue;
-
-				if (clients[client_index].output_sent <
-					clients[client_index].output_used &&
-					clients[client_index].tls_write_wait == 0 &&
-					(revents & POLLOUT))
-				{
-					if (!flush_client_output(&clients[client_index]) ||
-						(clients[client_index].close_after_flush &&
-						 clients[client_index].output_sent ==
-						 clients[client_index].output_used))
-					{
-						close_client(&clients[client_index]);
-						continue;
-					}
-					if (clients[client_index].output_sent ==
-						clients[client_index].output_used &&
-						(clients[client_index].input_start <
-						 clients[client_index].used ||
-						 clients[client_index].input_eof))
-						clients[client_index].input_ready = true;
-				}
-				if (clients[client_index].fd >= 0 &&
-					clients[client_index].output_sent ==
-					clients[client_index].output_used &&
-					clients[client_index].tls_read_wait == 0 &&
-					(revents & POLLIN))
-				{
-					if (!process_client(&clients[client_index], false))
-						close_client(&clients[client_index]);
-				}
-				if (clients[client_index].fd < 0)
-					continue;
-				if (revents & POLLHUP)
-				{
-					if (clients[client_index].tls_read_wait != 0 ||
-						clients[client_index].tls_write_wait != 0 ||
-						clients[client_index].output_sent <
-						clients[client_index].output_used)
-					{
-						clients[client_index].tls_skip_shutdown = true;
-						close_client(&clients[client_index]);
-						continue;
-					}
-					if (!(revents & POLLIN))
-					{
-						if (!process_client(&clients[client_index], false))
-						{
-							close_client(&clients[client_index]);
-							continue;
-						}
-						if (clients[client_index].fd < 0)
-							continue;
-					}
-					if (clients[client_index].tls_read_wait != 0 ||
-						clients[client_index].tls_write_wait != 0 ||
-						clients[client_index].output_sent <
-						clients[client_index].output_used)
-					{
-						clients[client_index].tls_skip_shutdown = true;
-						close_client(&clients[client_index]);
-						continue;
-					}
-					clients[client_index].input_ready = true;
-				}
-				continue;
-			}
-#endif
-			if (poll_fds[i].revents & POLLOUT)
-				clients[client_index].output_ready = true;
-			if (poll_fds[i].revents & POLLIN)
-			{
-				if (!process_client(&clients[client_index], false))
-					close_client(&clients[client_index]);
-			}
-			if (clients[client_index].fd < 0)
-				continue;
-			if (poll_fds[i].revents & POLLHUP)
-				clients[client_index].peer_hung_up = true;
-		}
-		refresh_client_read_activity(clients, client_slots);
-		flush_ready_client_outputs(clients, client_slots);
+		dispatch_poll_events(&server);
 	}
 
-	for (i = 0; i < client_slots; i++)
-		close_client(&clients[i]);
-	pfree(poll_to_client);
-	pfree(poll_fds);
-	pfree(clients);
+	for (i = 0; i < server.client_slots; i++)
+		close_client(&server.clients[i]);
+	pfree(server.poll_to_client);
+	pfree(server.poll_fds);
+	pfree(server.clients);
 }
 
 PgLocalCacheDeferredResult
@@ -1123,10 +1126,7 @@ flush_client_output(PgLocalCacheClient *client)
 		{
 			client->output_sent += (Size) written;
 			wrote = true;
-			/* A short nonblocking write is backpressure too.  The old flush loop
-			 * immediately retried until EAGAIN; the readiness loop must record the
-			 * same episode without issuing another write in this turn.
-			 */
+			/* A short write signals backpressure until the next writable event. */
 			if (!retry_partial &&
 				client->output_sent < client->output_used)
 				record_client_output_backpressure(client);
@@ -1214,7 +1214,6 @@ flush_ready_client_outputs(PgLocalCacheClient *clients, int client_slots)
 		if (client->fd < 0)
 			continue;
 #ifdef USE_OPENSSL
-		/* TLS retains its existing write/retry path. */
 		if (client->ssl != NULL)
 			continue;
 #endif
@@ -1313,13 +1312,274 @@ finish_client_turn(PgLocalCacheClient *client)
 	return true;
 }
 
+typedef enum PgLocalCacheClientAction
+{
+	PGLC_CLIENT_CONTINUE,
+	PGLC_CLIENT_FINISH,
+	PGLC_CLIENT_PAUSE,
+	PGLC_CLIENT_CLOSE
+} PgLocalCacheClientAction;
+
+typedef struct PgLocalCacheParsedCommand
+{
+	PgLocalCacheRespArg args[PGLC_RESP_MAX_ARGS];
+	int			argc;
+	Size		consumed;
+	int			parse_result;
+	const char *protocol_error;
+} PgLocalCacheParsedCommand;
+
+static bool
+drain_deferred_client_input(PgLocalCacheClient *client, bool retry_tls_read)
+{
+	ssize_t		received;
+
+#ifndef USE_OPENSSL
+	(void) retry_tls_read;
+#endif
+	if (client->used >= PGLC_REQUEST_MAX || client->input_eof
+#ifdef USE_OPENSSL
+		|| (client->ssl != NULL && client->tls_read_wait != 0 && !retry_tls_read)
+#endif
+		)
+		return finish_client_turn(client);
+
+	received = client_recv(client, client->input + client->used,
+						   PGLC_REQUEST_MAX - client->used);
+	if (received < 0 && errno == EINTR)
+		return finish_client_turn(client);
+	if (received == 0)
+	{
+		client->input_eof = true;
+		return finish_client_turn(client);
+	}
+	if (received > 0)
+	{
+		client->used += (Size) received;
+		client->read_activity_pending = true;
+		return finish_client_turn(client);
+	}
+	if (errno == EAGAIN || errno == EWOULDBLOCK)
+		return finish_client_turn(client);
+	return false;
+}
+
+static PgLocalCacheClientAction
+ensure_client_output_room(PgLocalCacheClient *client)
+{
+	/* Reserve the response before executing a command that cannot be replayed. */
+	if (PGLC_OUTPUT_BUFFER_MAX - client->output_used >= PGLC_RESPONSE_MAX)
+		return PGLC_CLIENT_CONTINUE;
+#ifdef USE_OPENSSL
+	if (client->ssl != NULL)
+	{
+		if (client->tls_write_wait != 0)
+		{
+			client->input_ready = true;
+			return PGLC_CLIENT_PAUSE;
+		}
+		if (!flush_client_output(client))
+			return PGLC_CLIENT_CLOSE;
+		if (client->output_sent >= client->output_used)
+			return PGLC_CLIENT_CONTINUE;
+		client->input_ready = true;
+		return PGLC_CLIENT_PAUSE;
+	}
+#endif
+	client->input_ready = true;
+	return PGLC_CLIENT_FINISH;
+}
+
+static PgLocalCacheClientAction
+handle_resp_parse_failure(PgLocalCacheClient *client,
+						  const PgLocalCacheParsedCommand *command)
+{
+	Size		error_length;
+	char	   *error_response;
+	bool		queued;
+
+	if (command->parse_result == 0)
+	{
+#ifdef PGLC_TEST_HOOKS
+		(void) pglc_test_end_request_palloc_count(false);
+#endif
+#ifdef USE_OPENSSL
+		if (client->ssl == NULL || client->tls_read_wait == 0)
+#endif
+			compact_client_input(client);
+		if (client->input_eof)
+		{
+			client->input_start = client->used;
+			return PGLC_CLIENT_CONTINUE;
+		}
+		if (client->used == PGLC_REQUEST_MAX)
+		{
+			client->close_after_flush = true;
+			return PGLC_CLIENT_FINISH;
+		}
+		return PGLC_CLIENT_CONTINUE;
+	}
+
+	pg_atomic_fetch_add_u64(&pglc_shared->protocol_errors, 1);
+	pg_atomic_fetch_add_u64(
+		&pglc_shared->stats_shards[worker_slot].client_request_errors, 1);
+	error_response = pglc_resp_error(command->protocol_error, &error_length);
+	queued = queue_response(client, error_response, error_length, true);
+	pfree(error_response);
+#ifdef PGLC_TEST_HOOKS
+	client->test_last_request_palloc_count =
+		pglc_test_end_request_palloc_count(true);
+#endif
+	if (!queued)
+		return PGLC_CLIENT_CLOSE;
+	client->input_start = client->used;
+	return PGLC_CLIENT_FINISH;
+}
+
+static void
+consume_parsed_command(PgLocalCacheClient *client, Size consumed)
+{
+	client->input_start += consumed;
+	if (client->retrying_deferred_miss)
+	{
+		client->retrying_deferred_miss = false;
+		client->deferred_deadline = 0;
+		client->deferred_deadline_expired = false;
+	}
+}
+
+static PgLocalCacheClientAction
+execute_parsed_command(PgLocalCacheClient *client,
+					   PgLocalCacheParsedCommand *command)
+{
+	MemoryContext previous_context;
+	char	   *response;
+	Size		response_length;
+	bool		close_after = false;
+	bool		queued;
+
+	if (!client->retrying_deferred_miss)
+		pg_atomic_fetch_add_u64(
+			&pglc_shared->stats_shards[worker_slot].client_requests, 1);
+	if (try_fast_read_hit(client, command->args, command->argc))
+	{
+#ifdef PGLC_TEST_HOOKS
+		client->test_last_request_palloc_count =
+			pglc_test_end_request_palloc_count(true);
+#endif
+		consume_parsed_command(client, command->consumed);
+		return PGLC_CLIENT_CONTINUE;
+	}
+	if (!client->authenticated &&
+		GetCurrentTimestamp() > auth_deadline_for(client))
+	{
+		client->input_start = client->used;
+		return PGLC_CLIENT_CLOSE;
+	}
+	previous_context = MemoryContextSwitchTo(command_context);
+	response = execute_command(client, command->args, command->argc,
+							   command->consumed, &response_length, &close_after);
+	if (response == NULL && client->deferred_miss != NULL)
+	{
+#ifdef PGLC_TEST_HOOKS
+		client->test_last_request_palloc_count =
+			pglc_test_end_request_palloc_count(true);
+#endif
+		Assert(CurrentMemoryContext == command_context);
+		MemoryContextSwitchTo(previous_context);
+		MemoryContextReset(command_context);
+		return PGLC_CLIENT_FINISH;
+	}
+	if (response == NULL)
+		elog(ERROR, "pg_local_cache deferred MGET lost its queue entry");
+	if (response_length > 0 && response[0] == '-')
+		pg_atomic_fetch_add_u64(
+			&pglc_shared->stats_shards[worker_slot].client_request_errors, 1);
+	queued = queue_response(client, response, response_length, close_after);
+#ifdef PGLC_TEST_HOOKS
+	client->test_last_request_palloc_count =
+		pglc_test_end_request_palloc_count(true);
+#endif
+	if (queued)
+		consume_parsed_command(client, command->consumed);
+	Assert(CurrentMemoryContext == command_context);
+	MemoryContextSwitchTo(previous_context);
+	MemoryContextReset(command_context);
+
+	if (!queued)
+		return PGLC_CLIENT_CLOSE;
+	if (close_after)
+	{
+		client->input_start = client->used;
+		return PGLC_CLIENT_FINISH;
+	}
+	return PGLC_CLIENT_CONTINUE;
+}
+
+static PgLocalCacheClientAction
+read_client_socket(PgLocalCacheClient *client)
+{
+#ifdef USE_OPENSSL
+	if (client->tls_read_wait == 0)
+#endif
+		compact_client_input(client);
+	for (;;)
+	{
+		ssize_t		received;
+
+#ifdef USE_OPENSSL
+		if (client->ssl != NULL && client->tls_read_wait == 0 &&
+			client->output_sent < client->output_used)
+		{
+			if (client->tls_write_wait != 0)
+				return PGLC_CLIENT_FINISH;
+			if (!flush_client_output(client))
+				return PGLC_CLIENT_CLOSE;
+			if (client->output_sent < client->output_used)
+			{
+				client->input_ready = true;
+				return PGLC_CLIENT_PAUSE;
+			}
+		}
+		Assert(client->ssl == NULL || client->output_sent ==
+			   client->output_used || client->tls_read_wait != 0);
+#endif
+		received = client_recv(client, client->input + client->used,
+						   PGLC_REQUEST_MAX - client->used);
+		if (received < 0 && errno == EINTR)
+			continue;
+		if (received == 0)
+		{
+			client->input_eof = true;
+			return PGLC_CLIENT_CONTINUE;
+		}
+		if (received > 0)
+		{
+			client->used += (Size) received;
+			client->read_activity_pending = true;
+#ifdef USE_OPENSSL
+			if (client->ssl != NULL &&
+				client->output_sent < client->output_used)
+			{
+				client->input_ready = true;
+				return PGLC_CLIENT_PAUSE;
+			}
+#endif
+			return PGLC_CLIENT_CONTINUE;
+		}
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return PGLC_CLIENT_FINISH;
+		return PGLC_CLIENT_CLOSE;
+	}
+}
+
 static bool
 process_client(PgLocalCacheClient *client, bool retry_tls_read)
 {
 	bool		read_attempted = false;
 	int			commands_processed = 0;
+	PgLocalCacheClientAction action = PGLC_CLIENT_CONTINUE;
 
-	(void) retry_tls_read;
 #ifdef USE_OPENSSL
 	Assert(client->tls_read_wait == 0 ||
 		   client->tls_read_wait == POLLIN ||
@@ -1333,294 +1593,59 @@ process_client(PgLocalCacheClient *client, bool retry_tls_read)
 		return true;
 	client->input_ready = false;
 	if (client->deferred_miss != NULL)
-	{
-		ssize_t		received = -1;
-
-		if (client->used < PGLC_REQUEST_MAX && !client->input_eof
-#ifdef USE_OPENSSL
-			&& (client->ssl == NULL || client->tls_read_wait == 0 ||
-				retry_tls_read)
-#endif
-			)
-			received = client_recv(client, client->input + client->used,
-								   PGLC_REQUEST_MAX - client->used);
-		else
-			return finish_client_turn(client);
-		if (received < 0 && errno == EINTR)
-			return finish_client_turn(client);
-		if (received == 0)
-		{
-			client->input_eof = true;
-			return finish_client_turn(client);
-		}
-		if (received > 0)
-		{
-			client->used += (Size) received;
-			client->read_activity_pending = true;
-			return finish_client_turn(client);
-		}
-		if (errno == EAGAIN || errno == EWOULDBLOCK)
-			return finish_client_turn(client);
-		return false;
-	}
+		return drain_deferred_client_input(client, retry_tls_read);
 	maybe_reload_mappings();
 
-	for (;;)
+	while (action == PGLC_CLIENT_CONTINUE)
 	{
 		while (client->input_start < client->used)
 		{
-			PgLocalCacheRespArg args[PGLC_RESP_MAX_ARGS];
-			int			argc;
-			Size		consumed;
-			const char *protocol_error;
-			int			parse_result;
-			MemoryContext previous_context;
-			char	   *response;
-			Size		response_length;
-			bool		close_after = false;
-			bool		queued;
+			PgLocalCacheParsedCommand command;
 
-			/*
-			 * Reserve room for the largest possible response before executing a
-			 * command.  SET and DEL must never be replayed merely because a
-			 * nonblocking send could not accept their response.
-			 */
-			if (PGLC_OUTPUT_BUFFER_MAX - client->output_used <
-				PGLC_RESPONSE_MAX)
-			{
-#ifdef USE_OPENSSL
-				if (client->ssl != NULL)
-				{
-					if (client->tls_write_wait != 0)
-					{
-						client->input_ready = true;
-						return true;
-					}
-					if (!flush_client_output(client))
-						return false;
-				}
-				else
-				{
-					client->input_ready = true;
-					return finish_client_turn(client);
-				}
-#else
-				client->input_ready = true;
-				return finish_client_turn(client);
-#endif
-				if (client->output_sent < client->output_used)
-				{
-					client->input_ready = true;
-					return true;
-				}
-			}
+			action = ensure_client_output_room(client);
+			if (action != PGLC_CLIENT_CONTINUE)
+				break;
 
 			worker_process_config_reload();
 			CHECK_FOR_INTERRUPTS();
 #ifdef PGLC_TEST_HOOKS
 			pglc_test_begin_request_palloc_count();
 #endif
-			parse_result = pglc_resp_parse(
+			command.parse_result = pglc_resp_parse(
 				client->input + client->input_start,
 				client->used - client->input_start,
-				args, &argc, &consumed, &protocol_error);
-			if (parse_result == 0)
+				command.args, &command.argc, &command.consumed,
+				&command.protocol_error);
+			if (command.parse_result <= 0)
 			{
-#ifdef PGLC_TEST_HOOKS
-				(void) pglc_test_end_request_palloc_count(false);
-#endif
-#ifdef USE_OPENSSL
-				if (client->ssl == NULL || client->tls_read_wait == 0)
-					compact_client_input(client);
-#else
-				compact_client_input(client);
-#endif
-				if (client->input_eof)
-				{
-					client->input_start = client->used;
-					break;
-				}
-				if (client->used == PGLC_REQUEST_MAX)
-				{
-					client->close_after_flush = true;
-					return finish_client_turn(client);
-				}
+				action = handle_resp_parse_failure(client, &command);
 				break;
 			}
-			if (parse_result < 0)
-			{
-				Size		error_length;
-				char	   *error_response;
 
-				pg_atomic_fetch_add_u64(&pglc_shared->protocol_errors, 1);
-				pg_atomic_fetch_add_u64(
-					&pglc_shared->stats_shards[worker_slot].client_request_errors, 1);
-				error_response = pglc_resp_error(protocol_error, &error_length);
-				queued = queue_response(client, error_response,
-										error_length, true);
-				pfree(error_response);
-				if (!queued)
-				{
-#ifdef PGLC_TEST_HOOKS
-					client->test_last_request_palloc_count =
-						pglc_test_end_request_palloc_count(true);
-#endif
-					return false;
-				}
-#ifdef PGLC_TEST_HOOKS
-				client->test_last_request_palloc_count =
-					pglc_test_end_request_palloc_count(true);
-#endif
-				client->input_start = client->used;
-				return finish_client_turn(client);
-			}
-
-			if (!client->retrying_deferred_miss)
-				pg_atomic_fetch_add_u64(
-					&pglc_shared->stats_shards[worker_slot].client_requests, 1);
-			if (try_fast_read_hit(client, args, argc))
-			{
-#ifdef PGLC_TEST_HOOKS
-				client->test_last_request_palloc_count =
-					pglc_test_end_request_palloc_count(true);
-#endif
-				if (client->retrying_deferred_miss)
-				{
-					client->retrying_deferred_miss = false;
-					client->deferred_deadline = 0;
-					client->deferred_deadline_expired = false;
-				}
-				client->input_start += consumed;
-				commands_processed++;
-				if (commands_processed >= pglc_max_pipeline_commands)
-				{
-					client->input_ready = client->input_start < client->used;
-					return finish_client_turn(client);
-				}
-				continue;
-			}
-			if (!client->authenticated &&
-				GetCurrentTimestamp() > auth_deadline_for(client))
-			{
-				client->input_start = client->used;
-				return false;
-			}
-			previous_context = MemoryContextSwitchTo(command_context);
-			response = execute_command(client, args, argc, consumed,
-							   &response_length, &close_after);
-			if (response == NULL && client->deferred_miss != NULL)
-			{
-#ifdef PGLC_TEST_HOOKS
-				client->test_last_request_palloc_count =
-					pglc_test_end_request_palloc_count(true);
-#endif
-				Assert(CurrentMemoryContext == command_context);
-				MemoryContextSwitchTo(previous_context);
-				MemoryContextReset(command_context);
-				return finish_client_turn(client);
-			}
-			if (response == NULL)
-				elog(ERROR, "pg_local_cache deferred MGET lost its queue entry");
-			if (response_length > 0 && response[0] == '-')
-				pg_atomic_fetch_add_u64(
-					&pglc_shared->stats_shards[worker_slot].client_request_errors, 1);
-			queued = queue_response(client, response, response_length,
-								close_after);
-#ifdef PGLC_TEST_HOOKS
-			client->test_last_request_palloc_count =
-				pglc_test_end_request_palloc_count(true);
-#endif
-			if (queued)
-				client->input_start += consumed;
-			if (queued && client->retrying_deferred_miss)
-			{
-				client->retrying_deferred_miss = false;
-				client->deferred_deadline = 0;
-				client->deferred_deadline_expired = false;
-			}
-			Assert(CurrentMemoryContext == command_context);
-			MemoryContextSwitchTo(previous_context);
-			MemoryContextReset(command_context);
-
-			if (!queued)
-				return false;
-			if (close_after)
-			{
-				client->input_start = client->used;
-				return finish_client_turn(client);
-			}
-
-			commands_processed++;
-			if (commands_processed >= pglc_max_pipeline_commands)
+			action = execute_parsed_command(client, &command);
+			if (action != PGLC_CLIENT_CONTINUE)
+				break;
+			if (++commands_processed >= pglc_max_pipeline_commands)
 			{
 				client->input_ready = client->input_start < client->used;
-				return finish_client_turn(client);
+				action = PGLC_CLIENT_FINISH;
+				break;
 			}
 		}
 
-		if (read_attempted)
-			break;
-		if (client->input_eof)
+		if (action != PGLC_CLIENT_CONTINUE || read_attempted || client->input_eof)
 			break;
 #ifdef USE_OPENSSL
-		if (client->ssl != NULL && client->tls_read_wait != 0 &&
-			!retry_tls_read)
+		if (client->ssl != NULL && client->tls_read_wait != 0 && !retry_tls_read)
 			break;
 #endif
-
-#ifdef USE_OPENSSL
-		if (client->tls_read_wait == 0)
-#endif
-			compact_client_input(client);
-		for (;;)
-		{
-			ssize_t		received;
-
-#ifdef USE_OPENSSL
-			if (client->ssl != NULL && client->tls_read_wait == 0 &&
-				client->output_sent < client->output_used)
-			{
-				if (client->tls_write_wait != 0)
-					return finish_client_turn(client);
-				if (!flush_client_output(client))
-					return false;
-				if (client->output_sent < client->output_used)
-				{
-					client->input_ready = true;
-					return true;
-				}
-			}
-			Assert(client->ssl == NULL || client->output_sent ==
-				   client->output_used || client->tls_read_wait != 0);
-#endif
-			received = client_recv(client, client->input + client->used,
-							   PGLC_REQUEST_MAX - client->used);
-			if (received < 0 && errno == EINTR)
-				continue;
-			read_attempted = true;
-			if (received == 0)
-			{
-				client->input_eof = true;
-				break;
-			}
-			if (received > 0)
-			{
-				client->used += (Size) received;
-				client->read_activity_pending = true;
-#ifdef USE_OPENSSL
-				if (client->ssl != NULL &&
-					client->output_sent < client->output_used)
-				{
-					client->input_ready = true;
-					return true;
-				}
-#endif
-				break;
-			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK)
-				return finish_client_turn(client);
-			return false;
-		}
+		action = read_client_socket(client);
+		read_attempted = true;
 	}
+
+	if (action == PGLC_CLIENT_CLOSE)
+		return false;
+	if (action == PGLC_CLIENT_PAUSE)
+		return true;
 	return finish_client_turn(client);
 }

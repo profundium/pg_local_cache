@@ -871,6 +871,208 @@ release_cache_entry(void)
 }
 
 static PgLocalCacheCacheEntry *
+cache_find_entry_locked(PgLocalCacheEntryQuery *query, uint32 *corrupt_entry_id)
+{
+	PgLocalCachePartition *cache_partition = query->partition;
+	uint32		entry_id;
+
+	if (!pglc_partition_index_valid(cache_partition, false))
+	{
+		query->corrupt = true;
+		entry_id = PGLC_INDEX_TOMBSTONE;
+	}
+	else
+		entry_id = pglc_index_find(&cache_partition->index, query->hash,
+								   cache_entry_hash_by_id,
+								   cache_entry_matches_query, query);
+	if (query->corrupt || entry_id > cache_partition->capacity)
+	{
+		query->corrupt = true;
+		if (corrupt_entry_id != NULL)
+			*corrupt_entry_id = query->corrupt_entry_id != 0 ?
+				query->corrupt_entry_id : PGLC_INDEX_TOMBSTONE;
+		return NULL;
+	}
+	return entry_id == 0 ? NULL : &cache_partition->entries[entry_id - 1];
+}
+
+static bool
+cache_alloc_entry_resources_locked(uint32 partition,
+								   const PgLocalCacheEntryQuery *query,
+								   uint32 *block_ref)
+{
+	PgLocalCachePartition *cache_partition = query->partition;
+	uint16		key_len = query->key_len;
+	uint32		class_size;
+
+	if (pglc_index_needs_rebuild(&cache_partition->index) &&
+		!rebuild_cache_index(partition))
+		return false;
+	if (cache_marker_find(partition, query->hash, query->key, key_len,
+						  query->relation_slot, query->slot_generation) != 0)
+		return false;
+	while (!pglc_arena_alloc(&cache_partition->arena, key_len,
+							 block_ref, &class_size))
+	{
+		if (evict_cache_entries(partition, pglc_arena_class_size(key_len), 0) == 0)
+		{
+			cache_admission_rejected(true);
+			return false;
+		}
+	}
+	if (cache_partition->free_entry_head == 0 &&
+		evict_cache_entries(partition, 0, 0) == 0)
+	{
+		if (!pglc_arena_free(&cache_partition->arena, *block_ref, key_len))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("pg_local_cache failed to release unindexed key block")));
+		cache_admission_rejected(false);
+		return false;
+	}
+	while (!reserve_cache_entry())
+	{
+		if (evict_cache_entries(partition, 0, 0) == 0)
+		{
+			if (!pglc_arena_free(&cache_partition->arena, *block_ref, key_len))
+				ereport(ERROR,
+						(errcode(ERRCODE_INTERNAL_ERROR),
+						 errmsg("pg_local_cache failed to release unindexed key block")));
+			cache_admission_rejected(false);
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint32
+cache_take_free_entry_locked(PgLocalCachePartition *cache_partition,
+							 uint32 block_ref, uint16 key_len)
+{
+	PgLocalCacheCacheEntry *entry;
+	uint32		entry_id;
+#ifdef PGLC_TEST_HOOKS
+	bool		test_occupied_head_injected = false;
+	uint32		test_saved_free_head = 0;
+#endif
+
+#ifdef PGLC_TEST_HOOKS
+	if (pglc_test_occupied_entry_free_head > 0 &&
+		cache_partition->entry_count > 0)
+	{
+		uint32		candidate_id;
+
+		for (candidate_id = 1; candidate_id <= cache_partition->capacity;
+			 candidate_id++)
+			if (cache_partition->entries[candidate_id - 1].in_use)
+			{
+				test_saved_free_head = cache_partition->free_entry_head;
+				cache_partition->free_entry_head = candidate_id;
+				pglc_test_occupied_entry_free_head = 0;
+				test_occupied_head_injected = true;
+				break;
+			}
+	}
+#endif
+	entry_id = cache_partition->free_entry_head;
+	if (entry_id == 0 || entry_id > cache_partition->capacity)
+	{
+		(void) pglc_arena_free(&cache_partition->arena, block_ref, key_len);
+		release_cache_entry();
+		cache_admission_rejected(false);
+		return 0;
+	}
+	entry = &cache_partition->entries[entry_id - 1];
+	if (entry->in_use ||
+		entry->free_next > cache_partition->capacity)
+	{
+#ifdef PGLC_TEST_HOOKS
+		if (test_occupied_head_injected)
+			cache_partition->free_entry_head = test_saved_free_head;
+#endif
+		(void) pglc_arena_free(&cache_partition->arena, block_ref, key_len);
+		release_cache_entry();
+		cache_admission_rejected(false);
+		return 0;
+	}
+	cache_partition->free_entry_head = entry->free_next;
+	return entry_id;
+}
+
+static PgLocalCacheCacheEntry *
+cache_init_and_insert_entry_locked(uint32 partition, PgLocalCacheEntryQuery *query,
+								   uint32 block_ref)
+{
+	PgLocalCachePartition *cache_partition = query->partition;
+	PgLocalCacheCacheEntry *entry;
+	uint16		key_len = query->key_len;
+	uint32		entry_id;
+	void	   *block;
+	PglcIndexInsertResult insert_result = PGLC_INDEX_PROBE_LIMIT;
+
+	entry_id = cache_take_free_entry_locked(cache_partition, block_ref, key_len);
+	if (entry_id == 0)
+		return NULL;
+
+	entry = &cache_partition->entries[entry_id - 1];
+	memset(entry, 0, sizeof(*entry));
+	pg_atomic_init_u64(&entry->last_access, 0);
+	entry->in_use = true;
+	entry->key_hash = query->hash;
+	entry->database_oid = query->database_oid;
+	entry->block_ref = block_ref;
+	entry->key_len = key_len;
+	entry->block_len = key_len;
+	entry->relation_oid = query->relation_oid;
+	entry->relation_slot = query->relation_slot;
+	entry->slot_generation = query->slot_generation;
+	entry->version = next_entry_generation(partition);
+	block = pglc_arena_block(&cache_partition->arena, block_ref);
+	if (block == NULL)
+	{
+		entry->in_use = false;
+		entry->free_next = cache_partition->free_entry_head;
+		cache_partition->free_entry_head = entry_id;
+		cache_partition->entry_count--;
+		release_cache_entry();
+		cache_admission_rejected(true);
+		return NULL;
+	}
+	memcpy(block, query->key, key_len);
+	cache_partition->entry_count++;
+	query->expected_id = entry_id;
+	if (!pglc_index_needs_rebuild(&cache_partition->index) ||
+		rebuild_cache_index(partition))
+		insert_result = pglc_index_insert(&cache_partition->index, query->hash,
+										  entry_id, cache_entry_hash_by_id,
+										  cache_entry_matches_query, query);
+	if (insert_result == PGLC_INDEX_PROBE_LIMIT &&
+		rebuild_cache_index(partition))
+		insert_result = pglc_index_insert(&cache_partition->index, query->hash,
+										  entry_id, cache_entry_hash_by_id,
+										  cache_entry_matches_query, query);
+	if (insert_result != PGLC_INDEX_INSERTED || query->corrupt)
+	{
+		if (!pglc_arena_free(&cache_partition->arena, block_ref, key_len))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("pg_local_cache failed to release rejected key block")));
+		entry->in_use = false;
+		entry->key_len = 0;
+		entry->block_len = 0;
+		entry->block_ref = PGLC_ARENA_NO_BLOCK;
+		entry->free_next = cache_partition->free_entry_head;
+		cache_partition->free_entry_head = entry_id;
+		Assert(cache_partition->entry_count > 0);
+		cache_partition->entry_count--;
+		release_cache_entry();
+		cache_admission_rejected(false);
+		return NULL;
+	}
+	return entry;
+}
+
+static PgLocalCacheCacheEntry *
 get_cache_entry_internal(Oid database_oid, Oid relation_oid,
 						 const char *nspace, const char *key,
 						 uint32 relation_slot, uint64 slot_generation,
@@ -882,16 +1084,9 @@ get_cache_entry_internal(Oid database_oid, Oid relation_oid,
 	PgLocalCachePartition *cache_partition;
 	PgLocalCacheEntryQuery query;
 	uint32		partition;
-	uint32		entry_id;
 	uint16		key_len;
 	uint64		hash;
 	uint32		block_ref;
-	uint32		class_size;
-	PglcIndexInsertResult insert_result;
-#ifdef PGLC_TEST_HOOKS
-	bool		test_occupied_head_injected = false;
-	uint32		test_saved_free_head = 0;
-#endif
 
 	if (corrupt_entry_id != NULL)
 		*corrupt_entry_id = 0;
@@ -919,175 +1114,12 @@ get_cache_entry_internal(Oid database_oid, Oid relation_oid,
 	query.relation_oid = relation_oid;
 	query.relation_slot = relation_slot;
 	query.slot_generation = slot_generation;
-	if (!pglc_partition_index_valid(cache_partition, false))
-	{
-		query.corrupt = true;
-		entry_id = PGLC_INDEX_TOMBSTONE;
-	}
-	else
-		entry_id = pglc_index_find(&cache_partition->index, hash,
-								   cache_entry_hash_by_id,
-								   cache_entry_matches_query, &query);
-	if (query.corrupt || entry_id > cache_partition->capacity)
-	{
-		if (corrupt_entry_id != NULL)
-			*corrupt_entry_id = query.corrupt_entry_id != 0 ?
-				query.corrupt_entry_id : PGLC_INDEX_TOMBSTONE;
+	entry = cache_find_entry_locked(&query, corrupt_entry_id);
+	if (entry != NULL || query.corrupt || !create)
+		return entry;
+	if (!cache_alloc_entry_resources_locked(partition, &query, &block_ref))
 		return NULL;
-	}
-	entry = entry_id == 0 ? NULL :
-		&cache_partition->entries[entry_id - 1];
-	if (entry == NULL && create)
-	{
-		if (pglc_index_needs_rebuild(&cache_partition->index) &&
-			!rebuild_cache_index(partition))
-			return NULL;
-		if (cache_marker_find(partition, hash, key, key_len, relation_slot,
-						   slot_generation) != 0)
-			return NULL;
-		while (!pglc_arena_alloc(&cache_partition->arena, key_len,
-								&block_ref, &class_size))
-		{
-			if (evict_cache_entries(partition,
-									pglc_arena_class_size(key_len), 0) == 0)
-			{
-				cache_admission_rejected(true);
-				return NULL;
-			}
-		}
-		if (cache_partition->free_entry_head == 0 &&
-			evict_cache_entries(partition, 0, 0) == 0)
-		{
-			if (!pglc_arena_free(&cache_partition->arena, block_ref,
-								 key_len))
-				ereport(ERROR,
-						(errcode(ERRCODE_INTERNAL_ERROR),
-						 errmsg("pg_local_cache failed to release unindexed key block")));
-			cache_admission_rejected(false);
-			return NULL;
-		}
-		while (!reserve_cache_entry())
-		{
-			if (evict_cache_entries(partition, 0, 0) == 0)
-			{
-				if (!pglc_arena_free(&cache_partition->arena, block_ref,
-									 key_len))
-					ereport(ERROR,
-							(errcode(ERRCODE_INTERNAL_ERROR),
-							 errmsg("pg_local_cache failed to release unindexed key block")));
-				cache_admission_rejected(false);
-				return NULL;
-			}
-		}
-#ifdef PGLC_TEST_HOOKS
-		if (pglc_test_occupied_entry_free_head > 0 &&
-			cache_partition->entry_count > 0)
-		{
-			uint32		candidate_id;
-
-			for (candidate_id = 1; candidate_id <= cache_partition->capacity;
-				 candidate_id++)
-				if (cache_partition->entries[candidate_id - 1].in_use)
-				{
-					test_saved_free_head = cache_partition->free_entry_head;
-					cache_partition->free_entry_head = candidate_id;
-					pglc_test_occupied_entry_free_head = 0;
-					test_occupied_head_injected = true;
-					break;
-				}
-		}
-#endif
-		entry_id = cache_partition->free_entry_head;
-		if (entry_id == 0 || entry_id > cache_partition->capacity)
-		{
-			(void) pglc_arena_free(&cache_partition->arena, block_ref, key_len);
-			release_cache_entry();
-			cache_admission_rejected(false);
-			return NULL;
-		}
-		entry = &cache_partition->entries[entry_id - 1];
-		if (entry->in_use ||
-			entry->free_next > cache_partition->capacity)
-		{
-#ifdef PGLC_TEST_HOOKS
-			if (test_occupied_head_injected)
-				cache_partition->free_entry_head = test_saved_free_head;
-#endif
-			(void) pglc_arena_free(&cache_partition->arena, block_ref, key_len);
-			release_cache_entry();
-			cache_admission_rejected(false);
-			return NULL;
-		}
-		cache_partition->free_entry_head = entry->free_next;
-		memset(entry, 0, sizeof(*entry));
-		pg_atomic_init_u64(&entry->last_access, 0);
-		entry->in_use = true;
-		entry->key_hash = hash;
-		entry->database_oid = database_oid;
-		entry->block_ref = block_ref;
-		entry->key_len = key_len;
-		entry->block_len = key_len;
-		entry->relation_oid = relation_oid;
-		entry->relation_slot = relation_slot;
-		entry->slot_generation = slot_generation;
-		entry->version = next_entry_generation(partition);
-		{
-			void *block = pglc_arena_block(&cache_partition->arena, block_ref);
-
-			if (block == NULL)
-			{
-				entry->in_use = false;
-				entry->free_next = cache_partition->free_entry_head;
-				cache_partition->free_entry_head = entry_id;
-				cache_partition->entry_count--;
-				release_cache_entry();
-				cache_admission_rejected(true);
-				return NULL;
-			}
-			memcpy(block, key, key_len);
-		}
-		cache_partition->entry_count++;
-		query.expected_id = entry_id;
-		if (pglc_index_needs_rebuild(&cache_partition->index))
-		{
-			if (rebuild_cache_index(partition))
-				insert_result = pglc_index_insert(&cache_partition->index, hash,
-											  entry_id, cache_entry_hash_by_id,
-										  cache_entry_matches_query, &query);
-			else
-				insert_result = PGLC_INDEX_PROBE_LIMIT;
-		}
-		else
-			insert_result = pglc_index_insert(&cache_partition->index, hash,
-										  entry_id, cache_entry_hash_by_id,
-									  cache_entry_matches_query, &query);
-		if (insert_result == PGLC_INDEX_PROBE_LIMIT)
-		{
-			if (rebuild_cache_index(partition))
-				insert_result = pglc_index_insert(&cache_partition->index, hash,
-											  entry_id, cache_entry_hash_by_id,
-										  cache_entry_matches_query, &query);
-		}
-		if (insert_result != PGLC_INDEX_INSERTED || query.corrupt)
-		{
-			if (!pglc_arena_free(&cache_partition->arena, block_ref, key_len))
-				ereport(ERROR,
-						(errcode(ERRCODE_INTERNAL_ERROR),
-						 errmsg("pg_local_cache failed to release rejected key block")));
-			entry->in_use = false;
-			entry->key_len = 0;
-			entry->block_len = 0;
-			entry->block_ref = PGLC_ARENA_NO_BLOCK;
-			entry->free_next = cache_partition->free_entry_head;
-			cache_partition->free_entry_head = entry_id;
-			Assert(cache_partition->entry_count > 0);
-			cache_partition->entry_count--;
-			release_cache_entry();
-			cache_admission_rejected(false);
-			return NULL;
-		}
-	}
-	return entry;
+	return cache_init_and_insert_entry_locked(partition, &query, block_ref);
 }
 
 PgLocalCacheCacheEntry *
@@ -1514,23 +1546,102 @@ cache_retire_malformed_entry_locked(const PgLocalCacheMapping *mapping,
 	return true;
 }
 
+typedef struct PgLocalCacheLookupOutput
+{
+	char	   *value;
+	Size		value_capacity;
+	Size	   *value_len;
+	bool	   *negative;
+	TransactionId *source_xmin;
+	PgLocalCacheReadToken *token;
+} PgLocalCacheLookupOutput;
+
+static void
+cache_populate_read_token(const PgLocalCacheMapping *mapping,
+						  const PgLocalCacheCacheEntry *entry,
+						  const PgLocalCacheFenceSnapshot *before,
+						  PgLocalCacheReadToken *token)
+{
+	token->config_generation = before->config_generation;
+	token->global_version = before->global_version;
+	token->global_epoch = before->global_epoch;
+	token->relation_version = before->relation_version;
+	token->relation_incarnation = before->relation_incarnation;
+	token->slot_generation = before->slot_generation;
+	token->relation_slot = mapping->relation_slot;
+	token->key_version = entry != NULL ? entry->version : 0;
+	token->source_observed_full_xid = entry != NULL ?
+		entry->source_observed_full_xid : 0;
+	token->has_entry = entry != NULL;
+}
+
+static bool
+cache_copy_hit_locked(const PgLocalCacheMapping *mapping,
+					  PgLocalCacheCacheEntry *entry,
+					  PgLocalCachePartition *cache_partition,
+					  const PgLocalCacheFenceSnapshot *before,
+					  const PgLocalCacheLookupOutput *output, bool *malformed)
+{
+	PgLocalCacheFenceSnapshot after;
+	const char *entry_block;
+	uint64		access_clock;
+	bool		hit = false;
+
+	if (!cache_entry_block(cache_partition, entry, &entry_block))
+		*malformed = true;
+	else if (entry->negative)
+	{
+		*output->negative = true;
+		hit = true;
+	}
+	else if (entry->value_len <= output->value_capacity)
+	{
+		const char *payload = entry_block + entry->key_len;
+
+		memcpy(output->value, payload, entry->value_len);
+		hit = true;
+	}
+	if (hit)
+	{
+		hit = read_fence_snapshot(mapping, entry, &after) &&
+			fence_snapshots_equal(before, &after);
+		if (hit && !entry->negative)
+		{
+			*output->value_len = entry->value_len;
+			*output->source_xmin = entry->source_xmin;
+		}
+		else if (!hit)
+		{
+			*output->negative = false;
+			*output->value_len = 0;
+			*output->source_xmin = InvalidTransactionId;
+			output->token->cacheable = false;
+		}
+	}
+	/*
+	 * Eviction only runs when admitting a new entry, and admission advances
+	 * the clock.  Marking a hit with the current admission epoch gives the
+	 * entry a second chance without a globally contended fetch-add on every
+	 * lookup.
+	 */
+	access_clock = pg_atomic_read_u64(&pglc_shared->clock);
+	if (pg_atomic_read_u64(&entry->last_access) != access_clock)
+		pg_atomic_write_u64(&entry->last_access, access_clock);
+	return hit;
+}
+
 static bool
 cache_lookup_locked(const PgLocalCacheMapping *mapping,
-					const char *canonical_key,
-					uint32 partition,
-					char *value, Size value_capacity, Size *value_len,
-					bool *negative, TransactionId *source_xmin,
-					PgLocalCacheReadToken *token,
+					const char *canonical_key, uint32 partition,
+					const PgLocalCacheLookupOutput *output,
 					bool create, bool *complete, bool *malformed,
 					uint32 *corrupt_entry_id)
 {
 	PgLocalCacheCacheEntry *entry;
 	PgLocalCacheFenceSnapshot before;
-	PgLocalCacheFenceSnapshot after;
-	const char *entry_block;
+	PgLocalCacheReadToken *token = output->token;
 	bool		stable;
 	bool		mapping_matches;
-	bool		hit = false;
 
 	*malformed = false;
 	*corrupt_entry_id = 0;
@@ -1553,65 +1664,51 @@ cache_lookup_locked(const PgLocalCacheMapping *mapping,
 		entry->slot_generation == mapping->relation_slot_generation;
 	*complete = mapping_matches;
 	stable = read_fence_snapshot(mapping, entry, &before);
-	token->config_generation = before.config_generation;
-	token->global_version = before.global_version;
-	token->global_epoch = before.global_epoch;
-	token->relation_version = before.relation_version;
-	token->relation_incarnation = before.relation_incarnation;
-	token->slot_generation = before.slot_generation;
-	token->relation_slot = mapping->relation_slot;
-	token->key_version = entry != NULL ? entry->version : 0;
-	token->source_observed_full_xid = entry != NULL ?
-		entry->source_observed_full_xid : 0;
-	token->has_entry = entry != NULL;
+	cache_populate_read_token(mapping, entry, &before, token);
 	token->cacheable = stable && mapping_matches;
+	if (!token->cacheable || !cache_entry_is_current_slot_locked(entry))
+		return false;
 
-	if (token->cacheable && cache_entry_is_current_slot_locked(entry))
+	return cache_copy_hit_locked(mapping, entry, &pglc_shared->partitions[partition],
+								 &before, output, malformed);
+}
+
+static bool
+cache_lookup_pass(const PgLocalCacheMapping *mapping, const char *canonical_key,
+				  uint32 partition, const PgLocalCacheLookupOutput *output)
+{
+	bool		complete = false;
+	bool		malformed = false;
+	uint32		corrupt_entry_id = 0;
+	bool		hit;
+
+	pglc_partition_lock_acquire(partition, LW_SHARED);
+	hit = cache_lookup_locked(mapping, canonical_key, partition, output,
+							  false, &complete, &malformed, &corrupt_entry_id);
+	pglc_partition_lock_release(partition);
+
+	if (malformed)
 	{
-		uint64		access_clock;
-
-		if (!cache_entry_block(&pglc_shared->partitions[partition], entry,
-							   &entry_block))
-			*malformed = true;
-		else if (entry->negative)
-		{
-			*negative = true;
-			hit = true;
-		}
-		else if (entry->value_len <= value_capacity)
-		{
-			const char *payload = entry_block + entry->key_len;
-
-			memcpy(value, payload, entry->value_len);
-			hit = true;
-		}
-		if (hit)
-		{
-			stable = read_fence_snapshot(mapping, entry, &after);
-			hit = stable && fence_snapshots_equal(&before, &after);
-			if (hit && !entry->negative)
-			{
-				*value_len = entry->value_len;
-				*source_xmin = entry->source_xmin;
-			}
-			else if (!hit)
-			{
-				*negative = false;
-				*value_len = 0;
-				*source_xmin = InvalidTransactionId;
-				token->cacheable = false;
-			}
-		}
-		/*
-		 * Eviction only runs when admitting a new entry, and admission advances
-		 * the clock.  Marking a hit with the current admission epoch gives the
-		 * entry a second chance without a globally contended fetch-add on every
-		 * lookup.
-		 */
-		access_clock = pg_atomic_read_u64(&pglc_shared->clock);
-		if (pg_atomic_read_u64(&entry->last_access) != access_clock)
-			pg_atomic_write_u64(&entry->last_access, access_clock);
+		/* Recheck, retire and refresh the token while holding the write lock. */
+		*output->negative = false;
+		*output->value_len = 0;
+		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
+		(void) cache_retire_malformed_entry_locked(mapping, canonical_key,
+												   partition, corrupt_entry_id);
+		hit = cache_lookup_locked(mapping, canonical_key, partition, output,
+								  false, &complete, &malformed, &corrupt_entry_id);
+		pglc_partition_lock_release(partition);
 	}
+	else if (!complete)
+	{
+		*output->negative = false;
+		*output->value_len = 0;
+		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
+		hit = cache_lookup_locked(mapping, canonical_key, partition, output,
+								  true, &complete, &malformed, &corrupt_entry_id);
+		pglc_partition_lock_release(partition);
+	}
+
 	return hit;
 }
 
@@ -1624,12 +1721,17 @@ pglc_cache_lookup_internal(const PgLocalCacheMapping *mapping,
 						   PgLocalCacheReadToken *token,
 						   bool count_stats)
 {
-	bool		complete = false;
-	bool		malformed = false;
-	uint32		corrupt_entry_id = 0;
-	bool		hit;
+	const PgLocalCacheLookupOutput output = {
+		.value = value,
+		.value_capacity = value_capacity,
+		.value_len = value_len,
+		.negative = negative,
+		.source_xmin = source_xmin,
+		.token = token
+	};
 	PgLocalCacheCacheKey cache_key;
 	uint32		partition;
+	bool		hit;
 #ifdef PGLC_TEST_HOOKS
 	bool		rechecked_after_pause = false;
 #endif
@@ -1638,68 +1740,30 @@ pglc_cache_lookup_internal(const PgLocalCacheMapping *mapping,
 	make_cache_key(&cache_key, MyDatabaseId, mapping->nspace,
 				   canonical_key, false);
 	partition = pglc_cache_partition(&cache_key);
-#ifdef PGLC_TEST_HOOKS
-lookup_again:
-#endif
-	complete = false;
-	malformed = false;
-	corrupt_entry_id = 0;
-	memset(token, 0, sizeof(*token));
-	*negative = false;
-	*value_len = 0;
-	*source_xmin = InvalidTransactionId;
-
-#ifdef PGLC_TEST_HOOKS
-	if (!rechecked_after_pause)
-		(void) pglc_test_pause_at("before_lookup_lock");
-#endif
-	pglc_partition_lock_acquire(partition, LW_SHARED);
-	hit = cache_lookup_locked(mapping, canonical_key, partition,
-							  value, value_capacity, value_len,
-							  negative, source_xmin, token,
-							  false, &complete, &malformed,
-							  &corrupt_entry_id);
-	pglc_partition_lock_release(partition);
-
-	if (malformed)
+	for (;;)
 	{
-		/* Recheck, retire and refresh the token while holding the write lock. */
+		memset(token, 0, sizeof(*token));
 		*negative = false;
 		*value_len = 0;
-		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-		(void) cache_retire_malformed_entry_locked(mapping, canonical_key,
-												 partition, corrupt_entry_id);
-		hit = cache_lookup_locked(mapping, canonical_key, partition,
-								  value, value_capacity, value_len,
-								  negative, source_xmin, token,
-								  false, &complete, &malformed,
-								  &corrupt_entry_id);
-		pglc_partition_lock_release(partition);
-	}
-	else if (!complete)
-	{
-		*negative = false;
-		*value_len = 0;
-		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-		hit = cache_lookup_locked(mapping, canonical_key, partition,
-							  value, value_capacity, value_len,
-							  negative, source_xmin, token,
-							  true, &complete, &malformed,
-							  &corrupt_entry_id);
-		pglc_partition_lock_release(partition);
-	}
+		*source_xmin = InvalidTransactionId;
 
 #ifdef PGLC_TEST_HOOKS
-	if (!rechecked_after_pause &&
-		pglc_test_pause_at("after_lookup_unlock"))
-	{
-		rechecked_after_pause = true;
-		goto lookup_again;
-	}
-
-	if (token->cacheable)
-		pglc_test_pause_at("after_token");
+		if (!rechecked_after_pause)
+			(void) pglc_test_pause_at("before_lookup_lock");
 #endif
+		hit = cache_lookup_pass(mapping, canonical_key, partition, &output);
+#ifdef PGLC_TEST_HOOKS
+		if (!rechecked_after_pause &&
+			pglc_test_pause_at("after_lookup_unlock"))
+		{
+			rechecked_after_pause = true;
+			continue;
+		}
+		if (token->cacheable)
+			pglc_test_pause_at("after_token");
+#endif
+		break;
+	}
 
 	if (count_stats && hit)
 	{
@@ -1783,21 +1847,228 @@ pglc_cache_retire_positive(const PgLocalCacheMapping *mapping,
 	return retired;
 }
 
+static void
+cache_store_abort_load_locked(PgLocalCacheCacheEntry *entry)
+{
+	entry->loading = false;
+	entry->load_id++;
+}
+
+static void
+cache_store_invalidate_load_locked(PgLocalCacheCacheEntry *entry)
+{
+	entry->valid = false;
+	cache_store_abort_load_locked(entry);
+}
+
+static bool
+cache_store_grow_block_locked(uint32 partition, PgLocalCacheCacheEntry *entry,
+							  uint32 new_block_len, uint32 requested_class)
+{
+	PgLocalCachePartition *cache_partition = &pglc_shared->partitions[partition];
+	uint32		entry_id = (uint32) (entry - cache_partition->entries) + 1;
+	uint32		old_block_ref = entry->block_ref;
+	uint32		old_block_len = entry->block_len;
+	uint32		new_block_ref = old_block_ref;
+	uint32		new_class;
+	char	   *block;
+	const char *old_block;
+
+	while (!pglc_arena_alloc(&cache_partition->arena, new_block_len,
+							 &new_block_ref, &new_class))
+	{
+		if (evict_cache_entries(partition, requested_class, entry_id) == 0)
+		{
+			/* The old payload is still intact. */
+			cache_store_abort_load_locked(entry);
+			cache_admission_rejected(true);
+			return false;
+		}
+	}
+	block = (char *) pglc_arena_block(&cache_partition->arena, new_block_ref);
+	old_block = (const char *) pglc_arena_block(&cache_partition->arena,
+											   old_block_ref);
+	if (block == NULL || old_block == NULL || new_class < new_block_len)
+	{
+		(void) pglc_arena_free(&cache_partition->arena, new_block_ref,
+							  new_block_len);
+		cache_store_invalidate_load_locked(entry);
+		cache_admission_rejected(true);
+		return false;
+	}
+	memcpy(block, old_block, entry->key_len);
+	entry->block_ref = new_block_ref;
+	entry->block_len = (uint16) new_block_len;
+	if (!pglc_arena_free(&cache_partition->arena, old_block_ref, old_block_len))
+	{
+		cache_store_invalidate_load_locked(entry);
+		cache_admission_rejected(true);
+		return false;
+	}
+	return true;
+}
+
+static bool
+cache_store_prepare_block_locked(uint32 partition, PgLocalCacheCacheEntry *entry,
+								 uint32 new_value_len, char **block_out)
+{
+	PgLocalCachePartition *cache_partition = &pglc_shared->partitions[partition];
+	uint32		old_block_ref = entry->block_ref;
+	uint32		old_block_len = entry->block_len;
+	uint32		old_class = pglc_arena_block_class(&cache_partition->arena,
+												  old_block_ref);
+	uint32		new_block_len;
+	uint32		requested_class;
+	char	   *block;
+
+	if (entry->key_len > UINT32_MAX - new_value_len ||
+		entry->key_len > UINT16_MAX - new_value_len)
+	{
+		cache_store_invalidate_load_locked(entry);
+		cache_admission_rejected(true);
+		return false;
+	}
+	new_block_len = (uint32) entry->key_len + new_value_len;
+	requested_class = pglc_arena_class_size(new_block_len);
+	if (requested_class == 0 || old_class == 0 ||
+		old_block_len != entry->key_len + entry->value_len ||
+		old_block_len > old_class ||
+		entry->key_len > new_block_len ||
+		new_value_len > new_block_len - entry->key_len)
+	{
+		cache_store_invalidate_load_locked(entry);
+		cache_admission_rejected(true);
+		return false;
+	}
+	if (requested_class > old_class)
+	{
+		if (!cache_store_grow_block_locked(partition, entry, new_block_len,
+										   requested_class))
+			return false;
+	}
+	else
+	{
+		if (!pglc_arena_resize(&cache_partition->arena, old_block_ref,
+							   old_block_len, new_block_len))
+		{
+			cache_store_invalidate_load_locked(entry);
+			cache_admission_rejected(true);
+			return false;
+		}
+		entry->block_len = (uint16) new_block_len;
+	}
+	block = (char *) pglc_arena_block(&cache_partition->arena, entry->block_ref);
+	if (block == NULL ||
+		pglc_arena_block_class(&cache_partition->arena,
+							 entry->block_ref) < new_block_len)
+	{
+		cache_store_invalidate_load_locked(entry);
+		cache_admission_rejected(true);
+		return false;
+	}
+	*block_out = block;
+	return true;
+}
+
+typedef struct PgLocalCacheStore
+{
+	const PgLocalCacheMapping *mapping;
+	const char *canonical_key;
+	const PgLocalCacheReadToken *token;
+	const char *value;
+	Size		value_len;
+	bool		negative;
+	uint64		load_id;
+	TransactionId source_xmin;
+	uint64		observed_full_xid;
+	uint32		partition;
+} PgLocalCacheStore;
+
+static bool
+cache_store_locked(const PgLocalCacheStore *store, bool *copied_out)
+{
+	const PgLocalCacheMapping *mapping = store->mapping;
+	const PgLocalCacheReadToken *token = store->token;
+	PgLocalCacheCacheEntry *entry;
+	PgLocalCacheFenceSnapshot before;
+	PgLocalCacheFenceSnapshot after;
+	uint32		new_value_len;
+	char	   *block;
+	bool		stored;
+
+	entry = get_cache_entry(MyDatabaseId, mapping->relation_oid,
+							mapping->nspace, store->canonical_key,
+							mapping->relation_slot,
+							mapping->relation_slot_generation, false);
+	if (entry == NULL || !read_fence_snapshot(mapping, entry, &before) ||
+		!fence_snapshot_matches_token(&before, token) ||
+		entry->relation_oid != mapping->relation_oid ||
+		entry->relation_slot != mapping->relation_slot ||
+		entry->slot_generation != mapping->relation_slot_generation ||
+		store->load_id == 0 || !entry->loading || entry->load_id != store->load_id ||
+		entry->global_epoch != token->global_epoch ||
+		entry->relation_version != token->relation_version ||
+		entry->relation_incarnation != token->relation_incarnation ||
+		entry->version != token->key_version)
+		return false;
+
+	new_value_len = store->negative ? 0 : (uint32) store->value_len;
+	if (!cache_store_prepare_block_locked(store->partition, entry, new_value_len,
+										  &block))
+		return false;
+	if (!store->negative && store->value_len > 0)
+	{
+		memcpy(block + entry->key_len, store->value, store->value_len);
+		if (copied_out != NULL)
+			*copied_out = true;
+	}
+	entry->negative = store->negative;
+	entry->value_len = (uint16) new_value_len;
+	entry->source_xmin = store->negative ?
+		InvalidTransactionId : store->source_xmin;
+	entry->source_observed_full_xid = store->observed_full_xid;
+	entry->global_epoch = token->global_epoch;
+	entry->relation_version = token->relation_version;
+	entry->relation_incarnation = token->relation_incarnation;
+	entry->relation_slot = token->relation_slot;
+	entry->slot_generation = token->slot_generation;
+	/*
+	 * The first successful fill wins.  Moving to a fresh generation
+	 * prevents a timed-out or orphaned former loader from overwriting it.
+	 * The successful owner fill also completes its outstanding lease.
+	 */
+	entry->version = next_entry_generation(store->partition);
+	cache_store_abort_load_locked(entry);
+	pg_write_barrier();
+	entry->valid = true;
+	stored = read_fence_snapshot(mapping, entry, &after) &&
+		fence_snapshot_fences_match_token(&after, token) &&
+		entry->valid;
+	if (!stored)
+		cache_store_invalidate_load_locked(entry);
+	pg_atomic_write_u64(
+		&entry->last_access,
+		pg_atomic_fetch_add_u64(&pglc_shared->clock, 1) + 1);
+	return stored;
+}
+
 bool
 pglc_cache_store(const PgLocalCacheMapping *mapping, const char *canonical_key,
 				const PgLocalCacheReadToken *token, const char *value,
 				Size value_len, bool negative, uint64 load_id,
 				TransactionId source_xmin)
 {
-	PgLocalCacheCacheEntry *entry;
-	PgLocalCacheFenceSnapshot before;
-	PgLocalCacheFenceSnapshot after;
-	bool		stored = false;
-	uint64		observed_full_xid;
-	uint32		partition;
-	uint32		entry_id;
-	uint32		new_block_len;
-	uint32		requested_class;
+	PgLocalCacheStore store = {
+		.mapping = mapping,
+		.canonical_key = canonical_key,
+		.token = token,
+		.value = value,
+		.value_len = value_len,
+		.negative = negative,
+		.load_id = load_id,
+		.source_xmin = source_xmin
+	};
+	bool		stored;
 #ifdef PGLC_TEST_HOOKS
 	bool		copied = false;
 #endif
@@ -1815,178 +2086,25 @@ pglc_cache_store(const PgLocalCacheMapping *mapping, const char *canonical_key,
 	 * The horizon lets SQL readers reject an entry before a 32-bit heap xmin
 	 * can become ambiguous after wraparound.
 	 */
-	observed_full_xid =
+	store.observed_full_xid =
 		U64FromFullTransactionId(ReadNextFullTransactionId());
 
 #ifdef PGLC_TEST_HOOKS
 	pglc_test_pause_at("before_store");
 #endif
 
-	partition = cache_partition_for(MyDatabaseId, mapping->nspace,
+	store.partition = cache_partition_for(MyDatabaseId, mapping->nspace,
 									 canonical_key);
 #ifdef PGLC_TEST_HOOKS
 	pglc_test_pause_at("before_store_lock");
 #endif
-	pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-	entry = get_cache_entry(MyDatabaseId, mapping->relation_oid,
-							mapping->nspace, canonical_key,
-							mapping->relation_slot,
-							mapping->relation_slot_generation, false);
-
-	if (entry != NULL && read_fence_snapshot(mapping, entry, &before) &&
-		fence_snapshot_matches_token(&before, token) &&
-		entry->relation_oid == mapping->relation_oid &&
-		entry->relation_slot == mapping->relation_slot &&
-		entry->slot_generation == mapping->relation_slot_generation &&
-		load_id != 0 && entry->loading && entry->load_id == load_id &&
-		entry->global_epoch == token->global_epoch &&
-		entry->relation_version == token->relation_version &&
-		entry->relation_incarnation == token->relation_incarnation &&
-		entry->version == token->key_version)
-	{
-		PgLocalCachePartition *cache_partition =
-			&pglc_shared->partitions[partition];
-		uint32		old_block_ref = entry->block_ref;
-		uint32		old_block_len = entry->block_len;
-		uint32		old_class = pglc_arena_block_class(
-			&cache_partition->arena, old_block_ref);
-		uint32		new_block_ref = old_block_ref;
-		uint32		new_value_len = negative ? 0 : (uint32) value_len;
-		char	   *block;
-		const char *old_block;
-
-		entry_id = (uint32) (entry - cache_partition->entries) + 1;
-		if (entry->key_len > UINT32_MAX - new_value_len ||
-			entry->key_len > UINT16_MAX - new_value_len)
-		{
-			entry->valid = false;
-			entry->loading = false;
-			entry->load_id++;
-			cache_admission_rejected(true);
-			goto store_done;
-		}
-		new_block_len = (uint32) entry->key_len + new_value_len;
-		requested_class = pglc_arena_class_size(new_block_len);
-		if (requested_class == 0 || old_class == 0 ||
-			old_block_len != entry->key_len + entry->value_len ||
-			old_block_len > old_class ||
-			entry->key_len > new_block_len ||
-			new_value_len > new_block_len - entry->key_len)
-		{
-			entry->valid = false;
-			entry->loading = false;
-			entry->load_id++;
-			cache_admission_rejected(true);
-			goto store_done;
-		}
-		if (requested_class > old_class)
-		{
-			uint32		new_class;
-
-			while (!pglc_arena_alloc(&cache_partition->arena, new_block_len,
-									 &new_block_ref, &new_class))
-			{
-				if (evict_cache_entries(partition, requested_class,
-										entry_id) == 0)
-				{
-					entry->loading = false;
-					entry->load_id++;
-					cache_admission_rejected(true);
-					goto store_done;
-				}
-			}
-			block = (char *) pglc_arena_block(&cache_partition->arena,
-												new_block_ref);
-			old_block = (const char *) pglc_arena_block(
-				&cache_partition->arena, old_block_ref);
-			if (block == NULL || old_block == NULL ||
-				new_class < new_block_len)
-			{
-				(void) pglc_arena_free(&cache_partition->arena, new_block_ref,
-										new_block_len);
-				entry->valid = false;
-				entry->loading = false;
-				entry->load_id++;
-				cache_admission_rejected(true);
-				goto store_done;
-			}
-			memcpy(block, old_block, entry->key_len);
-			entry->block_ref = new_block_ref;
-			entry->block_len = (uint16) new_block_len;
-			if (!pglc_arena_free(&cache_partition->arena, old_block_ref,
-								 old_block_len))
-			{
-				entry->valid = false;
-				entry->loading = false;
-				entry->load_id++;
-				cache_admission_rejected(true);
-				goto store_done;
-			}
-		}
-		else if (!pglc_arena_resize(&cache_partition->arena, old_block_ref,
-									old_block_len, new_block_len))
-		{
-			entry->valid = false;
-			entry->loading = false;
-			entry->load_id++;
-			cache_admission_rejected(true);
-			goto store_done;
-		}
-		else
-			entry->block_len = (uint16) new_block_len;
-		block = (char *) pglc_arena_block(&cache_partition->arena,
-											entry->block_ref);
-		if (block == NULL ||
-			pglc_arena_block_class(&cache_partition->arena,
-								 entry->block_ref) < new_block_len)
-		{
-			entry->valid = false;
-			entry->loading = false;
-			entry->load_id++;
-			cache_admission_rejected(true);
-			goto store_done;
-		}
-		if (!negative && value_len > 0)
-		{
-			memcpy(block + entry->key_len, value, value_len);
+	pglc_partition_lock_acquire(store.partition, LW_EXCLUSIVE);
 #ifdef PGLC_TEST_HOOKS
-			copied = true;
+	stored = cache_store_locked(&store, &copied);
+#else
+	stored = cache_store_locked(&store, NULL);
 #endif
-		}
-		entry->negative = negative;
-		entry->value_len = (uint16) new_value_len;
-		entry->source_xmin = negative ? InvalidTransactionId : source_xmin;
-		entry->source_observed_full_xid = observed_full_xid;
-		entry->global_epoch = token->global_epoch;
-		entry->relation_version = token->relation_version;
-		entry->relation_incarnation = token->relation_incarnation;
-		entry->relation_slot = token->relation_slot;
-		entry->slot_generation = token->slot_generation;
-		/*
-		 * The first successful fill wins.  Moving to a fresh generation
-		 * prevents a timed-out or orphaned former loader from overwriting it.
-		 * The successful owner fill also completes its outstanding lease.
-		 */
-		entry->version = next_entry_generation(partition);
-		entry->loading = false;
-		entry->load_id++;
-		pg_write_barrier();
-		entry->valid = true;
-		stored = read_fence_snapshot(mapping, entry, &after) &&
-			fence_snapshot_fences_match_token(&after, token) &&
-			entry->valid;
-		if (!stored)
-		{
-			entry->valid = false;
-			entry->loading = false;
-			entry->load_id++;
-		}
-		pg_atomic_write_u64(
-			&entry->last_access,
-			pg_atomic_fetch_add_u64(&pglc_shared->clock, 1) + 1);
-	}
-store_done:
-	pglc_partition_lock_release(partition);
+	pglc_partition_lock_release(store.partition);
 #ifdef PGLC_TEST_HOOKS
 	if (copied)
 		pglc_test_pause_at("after_store_unlock");
@@ -1997,87 +2115,68 @@ store_done:
 	return stored;
 }
 
-PgLocalCacheLoadClaim
-pglc_cache_claim_load(const PgLocalCacheMapping *mapping,
-					  const char *canonical_key,
-					  const PgLocalCacheReadToken *token,
-					  uint64 *load_id)
+static bool
+cache_claim_can_start_locked(const PgLocalCacheMapping *mapping,
+							 const char *canonical_key, uint32 partition,
+							 const PgLocalCacheCacheEntry *entry,
+							 const PgLocalCacheFenceSnapshot *before)
 {
-	PgLocalCacheCacheEntry *entry;
-	PgLocalCacheFenceSnapshot before;
-	PgLocalCacheFenceSnapshot after;
-	PgLocalCacheLoadClaim result = PGLC_LOAD_BYPASS;
-	bool		snapshot_stable;
-	TimestampTz now = GetCurrentTimestamp();
-	uint32		partition;
 	uint32		marker_id;
 	uint16		key_len;
 
-	*load_id = 0;
-	if (!token->cacheable || !token->has_entry)
-		return result;
-
-#ifdef PGLC_TEST_HOOKS
-	pglc_test_pause_at("before_claim");
-#endif
-
-	partition = cache_partition_for(MyDatabaseId, mapping->nspace,
-									 canonical_key);
-#ifdef PGLC_TEST_HOOKS
-	pglc_test_pause_at("before_claim_lock");
-#endif
-	pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-	if (mapping->relation_slot >= (uint32) pglc_relation_states)
-		goto done;
-	entry = get_cache_entry(MyDatabaseId, mapping->relation_oid,
-							mapping->nspace, canonical_key,
-							mapping->relation_slot,
-							mapping->relation_slot_generation, false);
-	snapshot_stable = read_fence_snapshot(mapping, entry, &before);
-	if (before.config_generation != mapping->config_generation ||
-		before.slot_generation != mapping->relation_slot_generation ||
-		before.relation_incarnation == 0 ||
+	if (before->config_generation != mapping->config_generation ||
+		before->slot_generation != mapping->relation_slot_generation ||
+		before->relation_incarnation == 0 ||
 		(entry != NULL &&
 		 (entry->relation_oid != mapping->relation_oid ||
 		  entry->relation_slot != mapping->relation_slot ||
 		  entry->slot_generation != mapping->relation_slot_generation)))
-		goto done;
+		return false;
 
 	key_len = (uint16) strnlen(canonical_key, PGLC_KEY_MAX);
 	if (key_len == PGLC_KEY_MAX)
-		goto done;
+		return false;
 	marker_id = cache_marker_find(partition,
 								  cache_key_hash64(MyDatabaseId, mapping->nspace,
 											   canonical_key, key_len),
 								  canonical_key, key_len, mapping->relation_slot,
 								  mapping->relation_slot_generation);
-	if (pg_atomic_read_u64(&pglc_shared->global_dirty_writers) != 0 ||
+	return pg_atomic_read_u64(&pglc_shared->global_dirty_writers) == 0 &&
 		pg_atomic_read_u64(
-			&pglc_relation_slots[mapping->relation_slot].dirty_writers) != 0 ||
-		(entry != NULL && entry->dirty_writers != 0) || marker_id != 0)
-		goto done;
+			&pglc_relation_slots[mapping->relation_slot].dirty_writers) == 0 &&
+		(entry == NULL || entry->dirty_writers == 0) && marker_id == 0;
+}
+
+static PgLocalCacheLoadClaim
+cache_claim_load_locked(const PgLocalCacheMapping *mapping,
+						const char *canonical_key,
+						const PgLocalCacheReadToken *token,
+						uint64 *load_id, uint32 partition, TimestampTz now)
+{
+	PgLocalCacheCacheEntry *entry;
+	PgLocalCacheFenceSnapshot before;
+	PgLocalCacheFenceSnapshot after;
+	bool		snapshot_stable;
+
+	if (mapping->relation_slot >= (uint32) pglc_relation_states)
+		return PGLC_LOAD_BYPASS;
+	entry = get_cache_entry(MyDatabaseId, mapping->relation_oid,
+							mapping->nspace, canonical_key,
+							mapping->relation_slot,
+							mapping->relation_slot_generation, false);
+	snapshot_stable = read_fence_snapshot(mapping, entry, &before);
+	if (!cache_claim_can_start_locked(mapping, canonical_key, partition, entry,
+									  &before))
+		return PGLC_LOAD_BYPASS;
 
 	/* A quiet stale token must refresh before any lease state can change. */
 	if (!snapshot_stable || entry == NULL ||
-		before.config_generation != token->config_generation ||
-		before.global_version != token->global_version ||
-		before.global_epoch != token->global_epoch ||
-		before.relation_version != token->relation_version ||
-		before.relation_incarnation != token->relation_incarnation ||
-		before.slot_generation != token->slot_generation ||
-		before.relation_slot != token->relation_slot ||
-		before.key_version != token->key_version)
-	{
-		result = PGLC_LOAD_RETRY;
-		goto done;
-	}
+		!fence_snapshot_matches_token(&before, token))
+		return PGLC_LOAD_RETRY;
 
 	/* A current value wins; never let a follower replace it with another read. */
 	if (cache_entry_is_current_slot_locked(entry))
-	{
-		result = PGLC_LOAD_RETRY;
-		goto done;
-	}
+		return PGLC_LOAD_RETRY;
 	if (entry->loading &&
 		(entry->global_epoch != token->global_epoch ||
 		 entry->relation_version != token->relation_version ||
@@ -2090,16 +2189,10 @@ pglc_cache_claim_load(const PgLocalCacheMapping *mapping,
 	}
 
 	if (cache_load_is_active_locked(entry, now, partition))
-	{
-		result = PGLC_LOAD_WAIT;
-		goto done;
-	}
+		return PGLC_LOAD_WAIT;
 	/* An expired lease revokes this token; retry with the new entry version. */
 	if (entry->version != token->key_version)
-	{
-		result = PGLC_LOAD_RETRY;
-		goto done;
-	}
+		return PGLC_LOAD_RETRY;
 
 	entry->loading = true;
 	entry->load_started = now;
@@ -2112,7 +2205,6 @@ pglc_cache_claim_load(const PgLocalCacheMapping *mapping,
 	if (entry->load_id == 0)
 		entry->load_id = 1;
 	*load_id = entry->load_id;
-	result = PGLC_LOAD_OWNER;
 	pg_read_barrier();
 	if (!read_fence_snapshot(mapping, entry, &after) ||
 		!fence_snapshot_matches_token(&after, token))
@@ -2123,14 +2215,39 @@ pglc_cache_claim_load(const PgLocalCacheMapping *mapping,
 			entry->load_id++;
 		}
 		*load_id = 0;
-		result = PGLC_LOAD_RETRY;
+		return PGLC_LOAD_RETRY;
 	}
-	if (result == PGLC_LOAD_OWNER)
-		pglc_worker_stat_add(&pglc_shared->singleflight_leaders,
-						 offsetof(PgLocalCacheWorkerStats,
-								  singleflight_leaders), 1);
+	pglc_worker_stat_add(&pglc_shared->singleflight_leaders,
+						 offsetof(PgLocalCacheWorkerStats, singleflight_leaders), 1);
+	return PGLC_LOAD_OWNER;
+}
 
-done:
+PgLocalCacheLoadClaim
+pglc_cache_claim_load(const PgLocalCacheMapping *mapping,
+					  const char *canonical_key,
+					  const PgLocalCacheReadToken *token,
+					  uint64 *load_id)
+{
+	PgLocalCacheLoadClaim result;
+	TimestampTz now = GetCurrentTimestamp();
+	uint32		partition;
+
+	*load_id = 0;
+	if (!token->cacheable || !token->has_entry)
+		return PGLC_LOAD_BYPASS;
+
+#ifdef PGLC_TEST_HOOKS
+	pglc_test_pause_at("before_claim");
+#endif
+
+	partition = cache_partition_for(MyDatabaseId, mapping->nspace,
+									 canonical_key);
+#ifdef PGLC_TEST_HOOKS
+	pglc_test_pause_at("before_claim_lock");
+#endif
+	pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
+	result = cache_claim_load_locked(mapping, canonical_key, token, load_id,
+									 partition, now);
 	pglc_partition_lock_release(partition);
 #ifdef PGLC_TEST_HOOKS
 	if (result == PGLC_LOAD_OWNER)

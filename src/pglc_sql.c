@@ -539,7 +539,6 @@ pglc_stats_json(void)
 							  offsetof(PgLocalCacheWorkerStats, client_sets)),
 		pglc_worker_stat_total(&pglc_shared->client_dels,
 							  offsetof(PgLocalCacheWorkerStats, client_dels)),
-		/* Every RESP hit comes from the shared/global hash in this design. */
 		cache_hits,
 		pglc_worker_stat_total(&pglc_shared->negative_writes,
 							  offsetof(PgLocalCacheWorkerStats, negative_writes)),
