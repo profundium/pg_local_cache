@@ -4,14 +4,12 @@ on:
   push:
     branches: [master]
     paths:
-      - site/**
       - docs/**
       - README.md
       - CONTRIBUTING.md
       - .github/workflows/pages.yml
   pull_request:
     paths:
-      - site/**
       - docs/**
       - README.md
       - CONTRIBUTING.md
@@ -40,19 +38,19 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: site/pnpm-lock.yaml
+          cache-dependency-path: docs/pnpm-lock.yaml
       - name: Install documentation dependencies
-        run: pnpm --dir site install --frozen-lockfile || pnpm --dir site install
+        run: pnpm --dir docs install --frozen-lockfile || pnpm --dir docs install
       - name: Build VitePress site
         env:
           DOCS_BASE: /pg_local_cache/
-        run: pnpm --dir site build
+        run: pnpm --dir docs build
       - name: Package the Pages artifact
         if: github.repository == 'profundium/pg_local_cache' && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           name: pages
-          path: site/.vitepress/dist
+          path: docs/.vitepress/dist
           retention-days: 14
 
   deploy:

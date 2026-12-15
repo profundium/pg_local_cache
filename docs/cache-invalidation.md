@@ -4,13 +4,11 @@ External cache-aside systems suffer from a well-known race: Reader A misses the 
 
 `pg_local_cache` prevents that race inside PostgreSQL using extension-owned triggers and a pre-commit transaction callback (`RegisterXactCallback`).
 
-<!-- vp-replace:ReadWriteTraceDiagram -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/write-invalidation-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="diagrams/write-invalidation.svg">
-  <img src="diagrams/write-invalidation.svg" alt="Commit-fenced write invalidation sequence showing triggers, RegisterXactCallback pre-commit fences, rollback preservation, and late-fill guard" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./diagrams/write-invalidation-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./diagrams/write-invalidation.svg">
+  <img src="./diagrams/write-invalidation.svg" alt="Commit-fenced write invalidation sequence showing triggers, RegisterXactCallback pre-commit fences, rollback preservation, and late-fill guard" width="100%">
 </picture>
-<!-- /vp-replace -->
 
 ## How the fence works across commit and rollback
 

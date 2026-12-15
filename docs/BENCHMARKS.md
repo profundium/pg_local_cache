@@ -2,7 +2,6 @@
 
 Two-machine 10 GbE measurements comparing `pg_local_cache` RESP2 `MGET`, Valkey 8.1.1, and prepared PostgreSQL SQL (`WHERE id = ANY($1)`). These numbers reflect the measured two-VM test stand, not universal production guarantees.
 
-<!-- vp-replace:BenchmarkExplorer -->
 ### Pinned-core reads (256 Go/pgx clients, 1-key `MGET`, median of repeats)
 
 | Server CPUs | Key set | `pg_local_cache` req/s (p99 · vCPU) | Valkey `io-threads=1` | Valkey `io-threads=2N` | Prepared SQL |
@@ -37,7 +36,6 @@ Two-machine 10 GbE measurements comparing `pg_local_cache` RESP2 `MGET`, Valkey 
 | `INSERT` | `on` | 64 | 65,688 | 63,011 (**-4.1%**) | 39,642 (-39.7%) |
 | `INSERT` | `off` | 32 | 123,679 | 117,868 (**-4.7%**) | 58,168 (-53.0%) |
 | `INSERT` | `off` | 64 | 138,454 | 130,805 (**-5.5%**) | 58,361 (-57.8%) |
-<!-- /vp-replace -->
 
 ## Key takeaways from build `c431bcc`
 
@@ -52,16 +50,16 @@ Two-machine 10 GbE measurements comparing `pg_local_cache` RESP2 `MGET`, Valkey 
 - **Repetitions**: Pinned runs used 5 repeats (2 repeats for 1-core Valkey `io-threads=1`, 20s each); all-core reads used 3 repeats (20s each); write overhead used 3 repeats (15s each); mixed (30s), stale probes (120s), and soak (3,600s) are single runs.
 
 Raw artifacts:
-[env.txt](benchmarks/3.1.0/env.txt) ·
-[stand.txt](benchmarks/3.1.0/stand.txt) ·
-[read-per-core.jsonl](benchmarks/3.1.0/read-per-core.jsonl) ·
-[read-per-core-valkey-io-threads-1.jsonl](benchmarks/3.1.0/read-per-core-valkey-io-threads-1.jsonl) ·
-[read-8-cores.jsonl](benchmarks/3.1.0/read-8-cores.jsonl) ·
-[read-8-cores-valkey-io-threads-1.jsonl](benchmarks/3.1.0/read-8-cores-valkey-io-threads-1.jsonl) ·
-[write-overhead.jsonl](benchmarks/3.1.0/write-overhead.jsonl) ·
-[mixed.jsonl](benchmarks/3.1.0/mixed.jsonl) ·
-[stale-probes-120s.jsonl](benchmarks/3.1.0/stale-probes-120s.jsonl) ·
-[soak-1h.jsonl](benchmarks/3.1.0/soak-1h.jsonl)
+[env.txt](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/env.txt) ·
+[stand.txt](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/stand.txt) ·
+[read-per-core.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/read-per-core.jsonl) ·
+[read-per-core-valkey-io-threads-1.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/read-per-core-valkey-io-threads-1.jsonl) ·
+[read-8-cores.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/read-8-cores.jsonl) ·
+[read-8-cores-valkey-io-threads-1.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/read-8-cores-valkey-io-threads-1.jsonl) ·
+[write-overhead.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/write-overhead.jsonl) ·
+[mixed.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/mixed.jsonl) ·
+[stale-probes-120s.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/stale-probes-120s.jsonl) ·
+[soak-1h.jsonl](https://github.com/profundium/pg_local_cache/blob/master/docs/benchmarks/3.1.0/soak-1h.jsonl)
 
 ## Reproduce with `bench/`
 
@@ -82,8 +80,3 @@ REPEATS=1 MIXED_SECONDS=30 MIXED_RATES=none,10000,30000,unlimited MIXED_KEY_DIST
 ```
 
 For single-machine Docker Compose smoke benchmarks, run `node examples/node-postgres/benchmark.mjs` and format the output with `python3 scripts/benchmark_report.py`.
-
-## Historical 2.x laptop measurements
-
-Earlier Apple M3 Max measurements used the deprecated 2.x SQL `mget` API (removed in 3.0.0) on a local loopback setup:
-- [2026-09-14 Go](benchmarks/2026-09-14-m3-max.json) · [2026-09-14 client](benchmarks/2026-09-14-m3-max-clients.json) · [2026-09-15 Go/RESP](benchmarks/2026-09-15-m3-max-resp.json)

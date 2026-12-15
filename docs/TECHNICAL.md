@@ -14,13 +14,11 @@ After altering mapped columns or primary keys via DDL, run `SELECT local_cache.r
 
 ## Read path and deferred locked misses
 
-<!-- vp-replace:ReadWriteTraceDiagram -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/read-path-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="diagrams/read-path.svg">
-  <img src="diagrams/read-path.svg" alt="pg_local_cache RESP2 MGET read path: fast-path hits, single-flight SPI misses, deferred lock queue, and enabled=off bypass" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./diagrams/read-path-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./diagrams/read-path.svg">
+  <img src="./diagrams/read-path.svg" alt="pg_local_cache RESP2 MGET read path: fast-path hits, single-flight SPI misses, deferred lock queue, and enabled=off bypass" width="100%">
 </picture>
-<!-- /vp-replace -->
 
 1. **Key canonicalization**: Each RESP `MGET` key (`CRUD:<db>.<schema>.<table>:<json pk>`) is validated and canonicalized before lookup.
 2. **Allocation-free single-key fast path**: Single-key `MGET` lookups on a 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary key scan JSON and serialize RESP replies directly from shared memory without per-request heap allocation (`text` requires a `UTF8` database). Multi-key requests, composite/UUID/bounded-varchar keys, and non-fast cache states use the general path.
@@ -40,13 +38,11 @@ See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write
 
 ## Shared memory layout and GUCs
 
-<!-- vp-replace:SlabArenaDiagram -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/slab-arena-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="diagrams/slab-arena.svg">
-  <img src="diagrams/slab-arena.svg" alt="pg_local_cache partitioned shared-memory architecture: descriptors, 64 KiB slab pages (256 B to 16 KiB), and CRC32C payload frames" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="./diagrams/slab-arena-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./diagrams/slab-arena.svg">
+  <img src="./diagrams/slab-arena.svg" alt="pg_local_cache partitioned shared-memory architecture: descriptors, 64 KiB slab pages (256 B to 16 KiB), and CRC32C payload frames" width="100%">
 </picture>
-<!-- /vp-replace -->
 
 At postmaster startup, `pg_local_cache` preallocates all descriptors, hash buckets, dirty markers, and worker/client structures inside `pg_local_cache.memory_budget_mb` (default `384` MiB). Admission failures and evictions never allocate beyond that budget; uncached rows fall back to PostgreSQL.
 

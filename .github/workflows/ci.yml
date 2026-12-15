@@ -6,7 +6,6 @@ on:
     paths-ignore:
       - "docs/**"
       - "examples/**"
-      - "site/**"
       - "README.md"
       - "CONTRIBUTING.md"
       - ".github/workflows/pages.yml"
@@ -16,7 +15,6 @@ on:
     paths-ignore:
       - "docs/**"
       - "examples/**"
-      - "site/**"
       - "README.md"
       - "CONTRIBUTING.md"
       - ".github/workflows/pages.yml"

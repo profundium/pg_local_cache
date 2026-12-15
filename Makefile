@@ -13,12 +13,13 @@ DATA := $(patsubst $(PGLC_SRCDIR)%,%,$(wildcard $(PGLC_SRCDIR)sql/pg_local_cache
 REGRESS = admin
 REGRESS_OPTS = --inputdir=$(PGLC_SRCDIR)test
 PGFILEDESC = "pg_local_cache - transaction-aware primary-key row cache"
-EXTRA_CLEAN = tests/unit/resp_test tests/unit/resp_test_sanitized \
-	tests/unit/row_payload_test tests/unit/row_payload_test_sanitized \
-	tests/unit/cache_arena_test tests/unit/cache_arena_test_sanitized \
-	tests/unit/cache_index_test tests/unit/cache_index_test_sanitized \
-	tests/unit/key_codec_test tests/unit/key_codec_test_sanitized \
-	tests/unit/resp_parse_replay tests/unit/resp_parse_replay_sanitized
+EXTRA_CLEAN = test/unit/resp_test test/unit/resp_test_sanitized \
+	test/unit/row_payload_test test/unit/row_payload_test_sanitized \
+	test/unit/cache_arena_test test/unit/cache_arena_test_sanitized \
+	test/unit/cache_index_test test/unit/cache_index_test_sanitized \
+	test/unit/key_codec_test test/unit/key_codec_test_sanitized \
+	test/unit/dirty_key_limit_test test/unit/dirty_key_limit_test_sanitized \
+	test/unit/resp_parse_replay test/unit/resp_parse_replay_sanitized
 
 PG_CPPFLAGS = -I$(srcdir)/src
 SHLIB_LINK =
@@ -78,11 +79,11 @@ verify-static:
 	scripts/bump-version.sh --check
 
 source-test:
-	$(MAKE) -C tests/unit check
+	$(MAKE) -C test/unit check
 	python3 -m unittest -v tests/bump_version_test.py
 
 source-sanitize:
-	$(MAKE) -C tests/unit sanitize
+	$(MAKE) -C test/unit sanitize
 
 integration:
 	python3 tests/whole_row_integration.py
