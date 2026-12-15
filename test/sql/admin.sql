@@ -28,7 +28,7 @@ SELECT 'tls-guc-contexts=', (
 WITH old_versions(version) AS (
     VALUES ('1.0.0'), ('1.1.0'), ('1.2.0'), ('1.2.1'), ('1.3.0'),
            ('2.0.0'), ('2.0.1'), ('2.0.2'), ('2.0.3'),
-           ('2.0.4'), ('3.0.0'), ('3.1.0')
+           ('2.0.4'), ('3.0.0'), ('3.1.0'), ('3.1.1')
 ), target_version AS (
     SELECT default_version
       FROM pg_catalog.pg_available_extensions
