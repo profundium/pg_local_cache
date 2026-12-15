@@ -58,15 +58,47 @@ SELECT 'worker-role-and-grants=', (
      WHERE r.rolname = 'regress_pglc_worker'
 );
 
-CREATE FUNCTION pg_temp.attach_error_contains(p_relation regclass, p_fragment text)
+CREATE FUNCTION pg_temp.attach_error_contains(
+    p_relation regclass,
+    p_fragment text,
+    p_namespace text DEFAULT 'admin_rejected'
+)
 RETURNS boolean
 LANGUAGE plpgsql
 AS $function$
 BEGIN
-    PERFORM local_cache.attach_table(p_relation, false, 'admin_rejected');
+    PERFORM local_cache.attach_table(p_relation, false, p_namespace);
     RETURN false;
 EXCEPTION WHEN OTHERS THEN
     RETURN pg_catalog.strpos(SQLERRM, p_fragment) > 0;
+END
+$function$;
+
+CREATE FUNCTION pg_temp.monitor_write_denied()
+RETURNS boolean
+LANGUAGE plpgsql
+AS $function$
+DECLARE
+    v_attach_denied boolean := false;
+    v_detach_denied boolean := false;
+    v_invalidate_denied boolean := false;
+BEGIN
+    BEGIN
+        PERFORM local_cache.attach_table('public.pglc_admin_attach'::regclass, false);
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_attach_denied := true;
+    END;
+    BEGIN
+        PERFORM local_cache.detach_table('public.pglc_admin_attach'::regclass);
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_detach_denied := true;
+    END;
+    BEGIN
+        PERFORM local_cache.invalidate('admin_attached');
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_invalidate_denied := true;
+    END;
+    RETURN v_attach_denied AND v_detach_denied AND v_invalidate_denied;
 END
 $function$;
 
@@ -109,6 +141,12 @@ SELECT 'reject-unlogged=', pg_temp.attach_error_contains(
 );
 SELECT 'reject-temporary=', pg_temp.attach_error_contains(
     'pg_temp.pglc_admin_temp'::regclass, 'supports only permanent ordinary tables'
+);
+SELECT 'reject-mapping-table=', pg_temp.attach_error_contains(
+    'local_cache.mapping'::regclass, 'cannot attach extension or system table'
+);
+SELECT 'reject-reserved-crud-namespace=', pg_temp.attach_error_contains(
+    'public.pglc_admin_attach'::regclass, 'invalid pg_local_cache namespace', 'CRUD'
 );
 
 WITH attached AS (
@@ -181,6 +219,44 @@ SELECT 'alter-keeps-mapping=', (
         = 'admin_attached'
     AND EXISTS (SELECT 1 FROM local_cache.mapping WHERE namespace = 'admin_attached')
 );
+ALTER TRIGGER pg_local_cache_row_invalidate ON public.pglc_admin_attach
+    RENAME TO pg_local_cache_row_renamed;
+SELECT 'reconcile-after-rename-runs=', (
+    local_cache.reconcile_table('public.pglc_admin_attach'::regclass) ->> 'namespace'
+        = 'admin_attached'
+);
+-- Separate statement so trigger catalog checks see post-reconcile state.
+SELECT 'reconcile-repairs-renamed-trigger=', (
+    NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'public.pglc_admin_attach'::regclass
+           AND tgname = 'pg_local_cache_row_renamed'
+    )
+    AND (
+        SELECT count(*) = 3 AND bool_and(tgenabled = 'A')
+          FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'public.pglc_admin_attach'::regclass
+           AND tgname IN ('pg_local_cache_statement_guard',
+                          'pg_local_cache_row_invalidate',
+                          'pg_local_cache_truncate_invalidate')
+    )
+);
+
+CREATE ROLE regress_pglc_monitor NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA local_cache TO regress_pglc_monitor;
+GRANT EXECUTE ON FUNCTION local_cache.health() TO regress_pglc_monitor;
+GRANT EXECUTE ON FUNCTION local_cache.stats() TO regress_pglc_monitor;
+GRANT EXECUTE ON FUNCTION local_cache.metrics() TO regress_pglc_monitor;
+SET ROLE regress_pglc_monitor;
+SELECT 'monitor-least-privilege-acl=', (
+    (local_cache.health() ? 'ready')
+    AND (SELECT count(*) = 1 FROM local_cache.metrics())
+    AND jsonb_typeof(local_cache.stats()) = 'object'
+    AND NOT pg_catalog.has_table_privilege(current_user, 'local_cache.mapping', 'SELECT')
+    AND pg_temp.monitor_write_denied()
+);
+RESET ROLE;
 -- Separate statements: subqueries in the detaching statement would still see
 -- the pre-detach snapshot.
 SELECT 'detach-returns-true=', local_cache.detach_table('public.pglc_admin_attach'::regclass);
@@ -196,6 +272,18 @@ SELECT 'drop-fixture-attached=', (
         'public.pglc_admin_drop'::regclass, false, 'admin_drop'
     ) IS NOT NULL
 );
+BEGIN;
+DROP TABLE public.pglc_admin_drop;
+ROLLBACK;
+SELECT 'drop-rollback-keeps-mapping=', (
+    EXISTS (SELECT 1 FROM local_cache.mapping WHERE namespace = 'admin_drop')
+    AND (
+        SELECT count(*) = 3
+          FROM pg_catalog.pg_trigger
+         WHERE tgrelid = 'public.pglc_admin_drop'::regclass
+           AND tgname LIKE 'pg_local_cache_%'
+    )
+);
 DROP TABLE public.pglc_admin_drop;
 SELECT 'drop-removes-mapping=', NOT EXISTS (
     SELECT 1 FROM local_cache.mapping WHERE namespace = 'admin_drop'
@@ -209,3 +297,5 @@ DROP TABLE public.pglc_admin_rls CASCADE;
 DROP TABLE public.pglc_admin_unlogged CASCADE;
 DROP OWNED BY regress_pglc_worker;
 DROP ROLE regress_pglc_worker;
+DROP OWNED BY regress_pglc_monitor;
+DROP ROLE regress_pglc_monitor;

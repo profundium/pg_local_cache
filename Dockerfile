@@ -24,13 +24,13 @@ RUN case "$POSTGRES_VARIANT" in \
         bookworm) \
             apt-get update \
             && apt-get install --yes --no-install-recommends \
-                build-essential libssl-dev python3 \
+                build-essential libssl-dev \
                 "postgresql-server-dev-${POSTGRES_MAJOR}" \
             && rm -rf /var/lib/apt/lists/* \
             && printf '%s\n' "/usr/lib/postgresql/${POSTGRES_MAJOR}/bin/pg_config" \
                 >/tmp/pg_config ;; \
         alpine3.23) \
-            apk add --no-cache bash build-base openssl-dev python3 \
+            apk add --no-cache bash build-base openssl-dev \
             && printf '%s\n' /usr/local/bin/pg_config >/tmp/pg_config ;; \
     esac
 

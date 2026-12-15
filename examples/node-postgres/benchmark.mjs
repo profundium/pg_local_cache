@@ -143,7 +143,7 @@ async function main() {
         }
         const writeCases = repeat % 2 ? ['writes-unattached', 'writes-attached'] : ['writes-attached', 'writes-unattached'];
         for (const workload of writeCases) {
-          results.push({ repeat, ...await run(clients, admin, 'postgres-any', workload, 1, requests) });
+          results.push({ repeat, ...await run(clients, admin, workload, 1, requests) });
         }
       }
     } catch (error) { failure = error; }

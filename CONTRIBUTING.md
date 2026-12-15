@@ -12,15 +12,15 @@
     -o pg_local_cache.port=0 \
     -o pg_local_cache.database=contrib_regression \
     -o pg_local_cache.role=regress_pglc_worker installcheck
-  docker run --rm -v "$PWD:/repo" -w /repo ubuntu:24.04 test/ci.sh 16
+  make docker-smoke
   ```
-- **RESP parser fuzzer & stress test**:
+- **RESP parser fuzzer & Go integration tests**:
   ```bash
   clang -DPGLC_RESP_STANDALONE -DPGLC_KEY_CODEC_STANDALONE -Isrc -g -O1 \
     -fsanitize=fuzzer,address,undefined \
     test/fuzz/resp_parse_fuzzer.c src/resp.c src/key_codec.c -o /tmp/resp_parse_fuzzer && \
     /tmp/resp_parse_fuzzer -max_total_time=60 test/fuzz/corpus/resp_parse
-  python3 tests/stress_integration.py
+  cd test/integration && go test -v -run '^TestStress$' .
   ```
 - **Node.js example**:
   ```bash
