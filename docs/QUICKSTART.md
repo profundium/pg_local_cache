@@ -1,6 +1,6 @@
 # Try pg_local_cache locally
 
-Run `pg_local_cache` 3.1.0 inside an isolated PostgreSQL 16 Docker container without touching any existing host database. Requires Git and Docker Compose with `up --wait`.
+Run `pg_local_cache` inside an isolated PostgreSQL 16 Docker container without touching any existing host database. Requires Git and Docker Compose with `up --wait`. (Prebuilt multi-arch images are also available on GHCR — see [Install on PostgreSQL 14–19](INSTALL_EXISTING.md#prebuilt-docker-images-ghcr).)
 
 ## Start the disposable container
 
@@ -24,6 +24,7 @@ Container initialization seeds 4,096 rows in `public.items` and attaches only th
 
 ```bash
 export REDISCLI_AUTH=DemoRespToken_0123456789abcdef0123456789
+redis-cli -2 -p 56379 GET 'CRUD:pglc_demo.public.items:{"id":42}'
 redis-cli -2 -p 56379 MGET \
   'CRUD:pglc_demo.public.items:{"id":42}' \
   'CRUD:pglc_demo.public.items:{"id":7}' \
@@ -31,7 +32,7 @@ redis-cli -2 -p 56379 MGET \
   'CRUD:pglc_demo.public.items:{"id":999999}'
 ```
 
-`MGET` preserves input positions and duplicate keys: index `0` and `2` both return row `42` as JSON strings, while missing key `999999` returns `(nil)`.
+`GET` returns a single JSON string (or `(nil)`). `MGET` preserves input positions and duplicate keys: index `0` and `2` both return row `42`, while missing key `999999` returns `(nil)`.
 
 Check worker readiness and cache hit counters from `psql`:
 
