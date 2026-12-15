@@ -327,19 +327,23 @@ execute_protocol_command(const PgLocalCacheRespArg *args, int argc,
 	}
 	if (pglc_resp_arg_equals(&args[0], "HELLO"))
 	{
+		char	   *hello;
+
 		if (argc != 2 || args[1].len != 1 || args[1].data[0] != '2')
 			return pglc_resp_error("NOPROTO only RESP2 is supported",
 								  response_length);
-		return raw_response(
+		hello = psprintf(
 			"*14\r\n"
 			"$6\r\nserver\r\n$14\r\npg_local_cache\r\n"
-			"$7\r\nversion\r\n$" PGLC_VERSION_LENGTH "\r\n" PGLC_VERSION "\r\n"
+			"$7\r\nversion\r\n$%zu\r\n%s\r\n"
 			"$5\r\nproto\r\n:2\r\n"
 			"$2\r\nid\r\n:0\r\n"
 			"$4\r\nmode\r\n$10\r\nstandalone\r\n"
 			"$4\r\nrole\r\n$6\r\nmaster\r\n"
 			"$7\r\nmodules\r\n*0\r\n",
-			response_length);
+			strlen(PGLC_VERSION), PGLC_VERSION);
+		*response_length = strlen(hello);
+		return hello;
 	}
 	if (pglc_resp_arg_equals(&args[0], "INFO"))
 	{

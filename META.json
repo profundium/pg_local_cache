@@ -51,10 +51,13 @@
   "no_index": {
     "directory": [
       ".github",
-      "assets",
+      "bench",
+      "debian",
       "docker",
-      "scripts",
-      "tests"
+      "docs",
+      "examples",
+      "rpm",
+      "test"
     ]
   }
 }
