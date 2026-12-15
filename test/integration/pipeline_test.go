@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -958,9 +959,11 @@ func (p pipelineCase) preprepare() {
 	}
 }
 
+var hookSeq atomic.Int64
+
 func (p pipelineCase) hook(signature, returns, symbol string) string {
 	p.t.Helper()
-	fn := "public.pglc_it_" + fmt.Sprint(os.Getpid()) + "_" + signature
+	fn := fmt.Sprintf("public.pglc_it_%d_%d_%s", os.Getpid(), hookSeq.Add(1), signature)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_, err := p.db.Exec(ctx, "CREATE FUNCTION "+fn+" RETURNS "+returns+
