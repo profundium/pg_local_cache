@@ -11,6 +11,12 @@ on:
       - "*.control"
       - ".github/workflows/packages.yml"
   workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build and test
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -46,6 +52,8 @@ jobs:
           git --version
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Build Debian packages and run installcheck
         shell: bash
@@ -118,6 +126,8 @@ jobs:
           git --version
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Build, install, and test PGDG RPM
         shell: bash

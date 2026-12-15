@@ -77,6 +77,11 @@ FROM postgres:${POSTGRES_MAJOR}-${POSTGRES_VARIANT} AS extension
 ARG POSTGRES_MAJOR
 ARG POSTGRES_VARIANT
 
+LABEL org.opencontainers.image.title="pg_local_cache" \
+      org.opencontainers.image.description="Transaction-aware whole-row cache for PostgreSQL primary keys over RESP" \
+      org.opencontainers.image.source="https://github.com/profundium/pg_local_cache" \
+      org.opencontainers.image.licenses="MIT"
+
 COPY --from=builder /stage/extension/ /tmp/pg_local_cache_extension/
 
 RUN case "$POSTGRES_VARIANT" in \

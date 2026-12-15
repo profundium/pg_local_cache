@@ -29,15 +29,22 @@ WITH old_versions(version) AS (
     VALUES ('1.0.0'), ('1.1.0'), ('1.2.0'), ('1.2.1'), ('1.3.0'),
            ('2.0.0'), ('2.0.1'), ('2.0.2'), ('2.0.3'),
            ('2.0.4'), ('3.0.0'), ('3.1.0')
+), target_version AS (
+    SELECT default_version
+      FROM pg_catalog.pg_available_extensions
+     WHERE name = 'pg_local_cache'
 ), paths AS (
     SELECT * FROM pg_catalog.pg_extension_update_paths('pg_local_cache')
 )
 SELECT 'update-paths=', (
-    SELECT count(paths.source) = 12
-       AND bool_and(paths.target = '3.1.1' AND paths.path IS NOT NULL)
+    SELECT count(paths.source) = (SELECT count(*) FROM old_versions)
+       AND (SELECT count(*) FROM target_version) = 1
+       AND bool_and(paths.path IS NOT NULL)
       FROM old_versions
+      CROSS JOIN target_version
       LEFT JOIN paths ON paths.source = old_versions.version
-                     AND paths.target = '3.1.1'
+                     AND paths.target = target_version.default_version
+                     AND target_version.default_version <> old_versions.version
 );
 
 SET client_min_messages = warning;

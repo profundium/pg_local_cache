@@ -1,0 +1,56 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "simple",
+  "include-component-in-tag": false,
+  "changelog-sections": [
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance Improvements" },
+    { "type": "revert", "section": "Reverts" },
+    { "type": "docs", "section": "Documentation" },
+    { "type": "refactor", "section": "Code Refactoring", "hidden": true },
+    { "type": "test", "section": "Tests", "hidden": true },
+    { "type": "build", "section": "Build System", "hidden": true },
+    { "type": "ci", "section": "Continuous Integration", "hidden": true },
+    { "type": "chore", "section": "Miscellaneous Chores", "hidden": true }
+  ],
+  "packages": {
+    ".": {
+      "package-name": "pg_local_cache",
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "pg_local_cache.control"
+        },
+        {
+          "type": "generic",
+          "path": "src/pg_local_cache.h"
+        },
+        {
+          "type": "generic",
+          "path": "rpm/pg_local_cache.spec"
+        },
+        {
+          "type": "generic",
+          "path": "compose.yaml"
+        },
+        {
+          "type": "json",
+          "path": "META.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "META.json",
+          "jsonpath": "$.provides.pg_local_cache.version"
+        },
+        {
+          "type": "json",
+          "path": "META.json",
+          "jsonpath": "$.provides.pg_local_cache.file"
+        }
+      ]
+    }
+  }
+}

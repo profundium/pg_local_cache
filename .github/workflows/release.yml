@@ -1,61 +1,113 @@
-name: Release pg_local_cache
+name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      publish_only:
+        description: Skip release-please and publish artifacts for the current tag ref
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify release tag
+  release-please:
+    name: Release Please
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Check out the release commit
+      - name: Run release-please
+        id: release
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Check out tag for manual publish
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_only }}
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify tag, version, and commit identity
+      - name: Resolve release outputs
+        id: resolve
         shell: bash
+        env:
+          PUBLISH_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_only }}
+          RP_CREATED: ${{ steps.release.outputs.release_created }}
+          RP_TAG: ${{ steps.release.outputs.tag_name }}
+          RP_VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -Eeuo pipefail
-          [[ "$GITHUB_REF" == refs/tags/* ]] || {
-            echo "::error::Run releases from a version tag"
-            exit 1
-          }
-          version="$(sed -n "s/^default_version = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" pg_local_cache.control)"
-          [[ -n "$version" && "$GITHUB_REF_NAME" == "v${version}" ]] || {
-            echo "::error::Tag ${GITHUB_REF_NAME} must match v<default_version> (v${version})"
-            exit 1
-          }
-          scripts/bump-version.sh --check
-          sha="$(git rev-parse HEAD)"
-          [[ "$sha" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" == "$sha" ]]
+          if [[ "$PUBLISH_ONLY" == "true" ]]; then
+            [[ "$GITHUB_REF" == refs/tags/v* ]] || {
+              echo "::error::Dispatch publish_only directly from a v* tag ref"
+              exit 1
+            }
+            version="$(sed -n "s/^default_version = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" pg_local_cache.control)"
+            [[ -n "$version" && "$GITHUB_REF_NAME" == "v${version}" ]] || {
+              echo "::error::Tag ${GITHUB_REF_NAME} must match v${version}"
+              exit 1
+            }
+            [[ "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" == "$GITHUB_SHA" ]] || {
+              echo "::error::Tag ${GITHUB_REF_NAME} does not resolve to ${GITHUB_SHA}"
+              exit 1
+            }
+            {
+              echo "should_publish=true"
+              echo "tag_name=${GITHUB_REF_NAME}"
+              echo "version=${version}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-  ci:
-    uses: ./.github/workflows/ci.yml
-
-  packages:
-    uses: ./.github/workflows/packages.yml
+          if [[ "$RP_CREATED" == "true" ]]; then
+            {
+              echo "should_publish=true"
+              echo "tag_name=${RP_TAG}"
+              echo "version=${RP_VERSION}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
   source:
-    needs: verify
+    name: Source tarball
+    needs: release-please
+    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Check out the release commit
+      - name: Check out release tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: test/integration/go.mod
+          cache-dependency-path: test/integration/go.sum
 
       - name: Install PostgreSQL server headers
         run: |
@@ -67,11 +119,18 @@ jobs:
 
       - name: Build and test source archive
         shell: bash
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -Eeuo pipefail
           V="$(sed -n "s/^default_version = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" pg_local_cache.control)"
-          SHA="$GITHUB_SHA"
-          [[ -n "$V" && "$(git rev-parse HEAD)" == "$SHA" ]]
+          [[ -n "$V" && "$TAG_NAME" == "v${V}" ]] || {
+            echo "::error::Tag ${TAG_NAME} must match v${V}"
+            exit 1
+          }
+          make verify-static
+          SHA="$(git rev-parse "refs/tags/${TAG_NAME}^{commit}")"
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
           mkdir -p dist "$RUNNER_TEMP/source-extract"
           git archive --format=tar --prefix="pg_local_cache-$V/" "$SHA" \
             | gzip -n >"dist/pg_local_cache-$V.tar.gz"
@@ -88,89 +147,167 @@ jobs:
           path: dist/pg_local_cache-*.tar.gz
           if-no-files-found: error
 
+  packages:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
+    uses: ./.github/workflows/packages.yml
+    with:
+      ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
+
+  docker:
+    name: GHCR PostgreSQL ${{ matrix.postgres }} (${{ matrix.variant }})
+    needs: [release-please, source, packages]
+    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17, 18, 19]
+        variant: [bookworm, alpine3.23]
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags and revision
+        id: meta
+        shell: bash
+        env:
+          PG_MAJOR: ${{ matrix.postgres }}
+          PG_VARIANT: ${{ matrix.variant }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          image="ghcr.io/${REPO,,}"
+          tags="${image}:${VERSION}-pg${PG_MAJOR}-${PG_VARIANT}"$'\n'"${image}:pg${PG_MAJOR}-${PG_VARIANT}"
+          if [[ "$PG_VARIANT" == "bookworm" ]]; then
+            tags+=$'\n'"${image}:${VERSION}-pg${PG_MAJOR}"$'\n'"${image}:pg${PG_MAJOR}"
+          fi
+          if [[ "$PG_MAJOR" == "16" && "$PG_VARIANT" == "bookworm" ]]; then
+            tags+=$'\n'"${image}:${VERSION}"$'\n'"${image}:latest"
+          fi
+          {
+            echo "revision=$(git rev-parse HEAD)"
+            echo "tags<<EOF"
+            echo "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            POSTGRES_MAJOR=${{ matrix.postgres }}
+            POSTGRES_VARIANT=${{ matrix.variant }}
+            PGLC_BUILD_ID=${{ needs.release-please.outputs.tag_name }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.release-please.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
+          cache-from: type=gha,scope=pg${{ matrix.postgres }}-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=pg${{ matrix.postgres }}-${{ matrix.variant }}
+
   publish:
-    needs: [verify, ci, packages, source]
+    name: Publish release assets
+    needs: [release-please, source, packages]
+    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      contents: write
       id-token: write
       attestations: write
-      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out release notes
+      - name: Check out release tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
 
       - name: Download all release artifacts
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: dist
+          pattern: "!*.dockerbuild"
           merge-multiple: true
 
-      - name: Write checksums and extract changelog notes
+      - name: Write checksums
         shell: bash
         run: |
           set -Eeuo pipefail
-          version="$(sed -n "s/^default_version = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" pg_local_cache.control)"
-          (
-            cd dist
-            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' \
-              | LC_ALL=C sort -z \
-              | xargs -0 sha256sum > SHA256SUMS
-            sha256sum --check SHA256SUMS
-          )
-          awk -v version="$version" \
-            'index($0, "## [" version "]") == 1 { found=1; next }
-             found && index($0, "## [") == 1 { exit }
-             found { print }
-             END { if (!found) exit 1 }' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
-          [[ -s "$RUNNER_TEMP/release-notes.md" ]] || {
-            echo "::error::CHANGELOG.md has no notes for ${version}"
-            exit 1
-          }
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' \
+            | LC_ALL=C sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Attest release artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
 
-      - name: Create GitHub release
+      - name: Upload assets to GitHub release
         shell: bash
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          VERSION: ${{ needs.release-please.outputs.version }}
         run: |
           set -Eeuo pipefail
-          version="$(sed -n "s/^default_version = '\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)'$/\1/p" pg_local_cache.control)"
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --target "$GITHUB_SHA" \
-            --title "pg_local_cache ${version}" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "pg_local_cache ${VERSION}" \
+              --generate-notes
+          fi
 
   pgxn:
-    needs: publish
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Publish PGXN bundle
+    needs: [release-please, publish]
+    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     container:
       image: pgxn/pgxn-tools:latest
     steps:
-      - name: Check out the published commit
+      - name: Check out release tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
 
-      - name: Check version metadata
-        run: scripts/bump-version.sh --check
-
       - name: Check tag version
-        shell: bash
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
           version="$(awk -F"'" '/^default_version = / {print $2}' pg_local_cache.control)"
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$TAG_NAME" = "v$version"
 
       - name: Build PGXN distribution
         run: pgxn-bundle
@@ -179,4 +316,9 @@ jobs:
         env:
           PGXN_USERNAME: ${{ secrets.PGXN_USERNAME }}
           PGXN_PASSWORD: ${{ secrets.PGXN_PASSWORD }}
-        run: pgxn-release
+        run: |
+          if [ -z "${PGXN_USERNAME:-}" ] || [ -z "${PGXN_PASSWORD:-}" ]; then
+            echo "::notice::Skipping pgxn-release because PGXN credentials are not configured"
+            exit 0
+          fi
+          pgxn-release

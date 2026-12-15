@@ -71,17 +71,13 @@ endif
 .PHONY: verify-static source-test source-sanitize integration docker-smoke
 
 verify-static:
-	python3 -m compileall -q tests/bump_version_test.py
 	bash -n docker/entrypoint.sh docker/healthcheck.sh docker/attach-table.sh \
-		docker/initdb/010_pg_local_cache.sh scripts/bump-version.sh \
-		.clusterfuzzlite/build.sh
-	scripts/bump-version.sh --check
+		docker/initdb/010_pg_local_cache.sh .clusterfuzzlite/build.sh
 	cd bench && go vet ./...
-	cd test/integration && go vet ./...
+	cd test/integration && go vet ./... && go test -v -count=1 -run '^TestVersionMetadata$$' .
 
 source-test:
 	$(MAKE) -C test/unit check
-	python3 -m unittest -v tests/bump_version_test.py
 	cd bench && go test ./...
 	cd test/integration && go test -run '^$$' ./... && go build -o /dev/null ./cmd/ci
 

@@ -1,6 +1,6 @@
 # Contributing
 
-`pg_local_cache` targets `3.1.0` on **PostgreSQL 14–19** (`RESP2 MGET` + trigger-fenced invalidation).
+`pg_local_cache` targets **PostgreSQL 14–19** (`RESP2 GET/MGET` + trigger-fenced invalidation).
 
 ## Tests and checks
 
@@ -42,4 +42,8 @@ DOCS_BASE=/pg_local_cache/ pnpm --dir docs build
 
 ## Releasing
 
-Run `scripts/bump-version.sh X.Y.Z`, review `CHANGELOG.md`, commit, and push tag `vX.Y.Z`.
+Merging conventional commits into `master` opens or updates the `release-please` PR, which bumps `.release-please-manifest.json`, `CHANGELOG.md`, `pg_local_cache.control`, `src/pg_local_cache.h`, `META.json`, `rpm/pg_local_cache.spec`, and `compose.yaml`. Because `release-please` force-updates its branch whenever `master` advances, wait until no other PRs are landing and then finalize the release PR for `X.Y.Z`:
+
+1. Add the extension upgrade script `sql/pg_local_cache--<prev>--X.Y.Z.sql` and rename `sql/pg_local_cache--<prev>.sql` to `sql/pg_local_cache--X.Y.Z.sql`.
+2. Prepend a matching `pg-local-cache (X.Y.Z-1)` entry to `debian/changelog` (for example with `dch -v X.Y.Z-1 "New upstream release."`).
+3. Wait for all CI checks (including `make verify-static`) to pass, then merge the release PR. `.github/workflows/release.yml` tags `vX.Y.Z`, builds source/deb/rpm archives with provenance, pushes multi-arch GHCR images, and publishes to PGXN.

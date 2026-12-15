@@ -8,19 +8,13 @@ on:
       - README.md
       - CONTRIBUTING.md
       - .github/workflows/pages.yml
-  pull_request:
-    paths:
-      - docs/**
-      - README.md
-      - CONTRIBUTING.md
-      - .github/workflows/pages.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 concurrency:
-  group: pg_local_cache-pages-${{ github.ref }}
-  cancel-in-progress: true
+  group: pg_local_cache-pages
+  cancel-in-progress: false
 jobs:
   build:
     name: Build VitePress site
@@ -40,7 +34,7 @@ jobs:
           cache: pnpm
           cache-dependency-path: docs/pnpm-lock.yaml
       - name: Install documentation dependencies
-        run: pnpm --dir docs install --frozen-lockfile || pnpm --dir docs install
+        run: pnpm --dir docs install --frozen-lockfile
       - name: Build VitePress site
         env:
           DOCS_BASE: /pg_local_cache/
