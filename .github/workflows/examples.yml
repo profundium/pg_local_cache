@@ -3,7 +3,7 @@ on:
   pull_request:
     paths:
       - examples/**
-      - tests/benchmark_launcher_smoke.py
+      - bench/**
       - .github/workflows/examples.yml
   workflow_dispatch:
 permissions:
@@ -28,6 +28,16 @@ jobs:
       PGLC_EXTENSION_REF: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Go for benchmark launcher
+        if: matrix.postgres == 16
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: examples/go-pgx/go.sum
+      - name: Test the benchmark module
+        if: matrix.postgres == 16
+        working-directory: bench
+        run: go vet ./... && go test -v ./...
       - name: Install Node example dependencies
         run: npm --prefix examples/node-postgres ci --ignore-scripts
       - name: Test the Node.js query helpers once
@@ -37,12 +47,6 @@ jobs:
         run: docker compose -f examples/compose.yaml -f examples/compose.resp.yaml up --build --wait --wait-timeout 120
       - name: Run Node.js example demo
         run: npm --prefix examples/node-postgres run demo
-      - name: Set up Go for benchmark launcher
-        if: matrix.postgres == 16
-        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
-        with:
-          go-version-file: examples/go-pgx/go.mod
-          cache-dependency-path: examples/go-pgx/go.sum
       - name: Run prepared SQL and RESP benchmark launcher
         if: matrix.postgres == 16
         env:
@@ -50,13 +54,13 @@ jobs:
           DURATION_SECONDS: "1"
           REPEATS: "1"
           BATCHES: "1,16,64"
-        run: ./examples/benchmark.sh all > benchmark.json
+        run: go -C bench run . demo all > benchmark.json
       - name: Preserve the measurements and their environment
         if: matrix.postgres == 16
         run: |
           mkdir -p benchmark-artifact
           cp benchmark.json benchmark-artifact/results.json
-          python3 scripts/benchmark_report.py benchmark.json > benchmark-artifact/report.md
+          go -C bench run . report ../benchmark.json > benchmark-artifact/report.md
           cp examples/node-postgres/package-lock.json benchmark-artifact/
           docker compose -f examples/compose.yaml -f examples/compose.resp.yaml config > benchmark-artifact/compose.yaml
           docker image inspect "$(docker compose -f examples/compose.yaml -f examples/compose.resp.yaml images -q postgres)" > benchmark-artifact/image.json

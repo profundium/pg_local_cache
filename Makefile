@@ -18,13 +18,12 @@ EXTRA_CLEAN = test/unit/resp_test test/unit/resp_test_sanitized \
 	test/unit/cache_arena_test test/unit/cache_arena_test_sanitized \
 	test/unit/cache_index_test test/unit/cache_index_test_sanitized \
 	test/unit/key_codec_test test/unit/key_codec_test_sanitized \
-	test/unit/dirty_key_limit_test test/unit/dirty_key_limit_test_sanitized \
 	test/unit/resp_parse_replay test/unit/resp_parse_replay_sanitized
 
 PG_CPPFLAGS = -I$(srcdir)/src
 SHLIB_LINK =
 
-STANDALONE_GOALS = verify-static source-test source-sanitize
+STANDALONE_GOALS = verify-static source-test source-sanitize integration docker-smoke
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(strip $(filter-out $(STANDALONE_GOALS),$(MAKECMDGOALS))),)
 SKIP_PGXS = 1
@@ -72,21 +71,25 @@ endif
 .PHONY: verify-static source-test source-sanitize integration docker-smoke
 
 verify-static:
-	python3 -m compileall -q scripts tests
+	python3 -m compileall -q tests/bump_version_test.py
 	bash -n docker/entrypoint.sh docker/healthcheck.sh docker/attach-table.sh \
-		docker/initdb/010_pg_local_cache.sh tests/docker_smoke.sh \
-		scripts/bump-version.sh
+		docker/initdb/010_pg_local_cache.sh scripts/bump-version.sh \
+		.clusterfuzzlite/build.sh
 	scripts/bump-version.sh --check
+	cd bench && go vet ./...
+	cd test/integration && go vet ./...
 
 source-test:
 	$(MAKE) -C test/unit check
 	python3 -m unittest -v tests/bump_version_test.py
+	cd bench && go test ./...
+	cd test/integration && go test -run '^$$' ./... && go build -o /dev/null ./cmd/ci
 
 source-sanitize:
 	$(MAKE) -C test/unit sanitize
 
 integration:
-	python3 tests/whole_row_integration.py
+	cd test/integration && go test -v -timeout 10m -run '^TestWholeRow$$' .
 
 docker-smoke:
-	bash tests/docker_smoke.sh
+	cd test/integration && go test -v -timeout 20m -run '^TestDockerSmoke$$' .

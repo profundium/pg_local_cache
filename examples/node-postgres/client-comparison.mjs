@@ -161,7 +161,7 @@ async function main() {
   } catch (error) { failure = error; }
   finally { await admin.end(); }
   const { stdout: revision } = await exec('git', ['rev-parse', 'HEAD']);
-  const { stdout: changes } = await exec('git', ['status', '--porcelain', '--', 'examples/benchmark.sh', 'examples/node-postgres', 'examples/go-pgx']);
+  const { stdout: changes } = await exec('git', ['status', '--porcelain', '--', 'bench/demo.go', 'examples/node-postgres', 'examples/go-pgx']);
   const pgVersion = JSON.parse(await readFile(new URL('./node_modules/pg/package.json', import.meta.url))).version;
   const redisVersion = JSON.parse(await readFile(new URL('./node_modules/@redis/client/package.json', import.meta.url))).version;
   console.log(JSON.stringify({ schema: 1, measured_at: new Date().toISOString(), harness_ref: revision.trim() + (changes ? '-dirty' : ''),

@@ -63,20 +63,26 @@ Raw artifacts:
 
 ## Reproduce with `bench/`
 
-The two-VM scripts live in [bench/README.md](https://github.com/profundium/pg_local_cache/blob/master/bench/README.md) and drive the [Go/pgx client](https://github.com/profundium/pg_local_cache/tree/master/examples/go-pgx).
+The two-VM Go module is documented in [bench/README.md](https://github.com/profundium/pg_local_cache/blob/master/bench/README.md) and drives the [Go/pgx client](https://github.com/profundium/pg_local_cache/tree/master/examples/go-pgx).
 
 ```bash
 # Pinned 1-vCPU-pair comparison (256 clients, 1-key MGET, 5 repeats)
 PGLC_SERVER_CPUS=0-1 REPEATS=5 BATCHES=1 CLIENTS=256 KEY_SPACES=0,100000 \
-  python3 bench/run_bench.py pinned.jsonl
+  go -C bench run . run ../pinned.jsonl
 
 # Full 16-vCPU read matrix (1/16/64 keys, 16/64/256 clients, 3 repeats)
-python3 bench/run_bench.py reads.jsonl
+go -C bench run . run ../reads.jsonl
 
 # Write overhead and 30s mixed read/write runs
-REPEATS=3 WRITE_SECONDS=15 WRITE_CLIENTS=32,64 python3 bench/write_bench.py writes.jsonl
+REPEATS=3 WRITE_SECONDS=15 WRITE_CLIENTS=32,64 go -C bench run . write ../writes.jsonl
 REPEATS=1 MIXED_SECONDS=30 MIXED_RATES=none,10000,30000,unlimited MIXED_KEY_DISTS=uniform,zipf \
-  python3 bench/write_bench.py mixed.jsonl
+  go -C bench run . write ../mixed.jsonl
 ```
 
-For single-machine Docker Compose smoke benchmarks, run `node examples/node-postgres/benchmark.mjs` and format the output with `python3 scripts/benchmark_report.py`.
+For a single-machine Docker Compose smoke benchmark, run these commands from the repository root.
+
+```bash
+CONNECTIONS=4 BATCHES=1,16,64 REPEATS=1 DURATION_SECONDS=1 \
+  go -C bench run . demo all > benchmark.json
+go -C bench run . report ../benchmark.json > benchmark.md
+```
