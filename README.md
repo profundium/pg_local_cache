@@ -1,8 +1,8 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/public/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="site/public/logo.svg">
-    <img src="site/public/logo.svg" alt="pg_local_cache mark" width="60" height="60">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/public/logo.svg">
+    <img src="docs/public/logo.svg" alt="pg_local_cache mark" width="60" height="60">
   </picture>
 
   <h1>pg_local_cache</h1>

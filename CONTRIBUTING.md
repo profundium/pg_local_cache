@@ -7,7 +7,7 @@
 - **Extension & C unit tests**:
   ```bash
   make verify-static source-test source-sanitize
-  make -C tests/unit check sanitize
+  make -C test/unit check sanitize
   pg_buildext -o shared_preload_libraries=pg_local_cache \
     -o pg_local_cache.port=0 \
     -o pg_local_cache.database=contrib_regression \
@@ -16,9 +16,10 @@
   ```
 - **RESP parser fuzzer & stress test**:
   ```bash
-  clang -DPGLC_RESP_STANDALONE -Isrc -g -O1 -fsanitize=fuzzer,address,undefined \
-    fuzz/resp_parse_fuzzer.c src/resp.c -o /tmp/resp_parse_fuzzer && \
-    /tmp/resp_parse_fuzzer -max_total_time=60 fuzz/corpus/resp_parse
+  clang -DPGLC_RESP_STANDALONE -DPGLC_KEY_CODEC_STANDALONE -Isrc -g -O1 \
+    -fsanitize=fuzzer,address,undefined \
+    test/fuzz/resp_parse_fuzzer.c src/resp.c src/key_codec.c -o /tmp/resp_parse_fuzzer && \
+    /tmp/resp_parse_fuzzer -max_total_time=60 test/fuzz/corpus/resp_parse
   python3 tests/stress_integration.py
   ```
 - **Node.js example**:
@@ -32,11 +33,11 @@
 
 ## Documentation site
 
-English guides live in `docs/`, English blog notes in `site/blog/`, and translated copies under `site/{ru,de,es,fr,zh}/`. Build the VitePress site locally with:
+English documentation lives in `docs/`. Build the VitePress site locally with:
 
 ```bash
-pnpm --dir site install
-DOCS_BASE=/pg_local_cache/ pnpm --dir site build
+pnpm --dir docs install
+DOCS_BASE=/pg_local_cache/ pnpm --dir docs build
 ```
 
 ## Releasing

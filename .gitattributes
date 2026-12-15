@@ -1,5 +1,8 @@
 BUILD-ID export-subst
-site/ export-ignore
+docs/.vitepress/ export-ignore
+docs/package.json export-ignore
+docs/pnpm-lock.yaml export-ignore
+docs/public/ export-ignore
 docs/benchmarks/ export-ignore
 .github/ export-ignore
 examples/ export-ignore
@@ -7,6 +10,5 @@ docker/ export-ignore
 Dockerfile export-ignore
 compose.yaml export-ignore
 .dockerignore export-ignore
-tests/browser/ export-ignore
 debian/ export-ignore
 rpm/ export-ignore
