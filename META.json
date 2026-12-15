@@ -7,7 +7,7 @@
     "Maksim Bronnikov"
   ],
   "license": "mit",
-  "release_status": "stable",
+  "release_status": "testing",
   "prereqs": {
     "runtime": {
       "requires": {

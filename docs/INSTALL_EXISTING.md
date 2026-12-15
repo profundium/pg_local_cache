@@ -1,10 +1,19 @@
 # Install on PostgreSQL 14–19
 
-`pg_local_cache` runs on Linux with PostgreSQL 14–19. Installing requires database superuser privileges, and loading the shared-memory module via `shared_preload_libraries` requires one PostgreSQL restart.
-
-> For PostgreSQL 19, build from a checkout that includes PostgreSQL 19 support; the 3.1.0 release does not support PostgreSQL 19.
+`pg_local_cache` runs on Linux with PostgreSQL 14–19 (`amd64` and `arm64`). Installing requires database superuser privileges, and loading the shared-memory module via `shared_preload_libraries` requires one PostgreSQL restart.
 
 ## 1. Install the binary
+
+### Prebuilt Docker images (GHCR)
+
+Multi-arch (`linux/amd64`, `linux/arm64`) images are published on release to `ghcr.io/profundium/pg_local_cache` for PostgreSQL `14`–`19` (`bookworm` and `alpine3.23`):
+
+```bash
+docker pull ghcr.io/profundium/pg_local_cache:pg16        # latest pg16-bookworm
+docker pull ghcr.io/profundium/pg_local_cache:pg19-alpine3.23
+```
+
+Tags follow `<version>-pg<major>-<variant>`, `pg<major>-<variant>`, `<version>-pg<major>`, `pg<major>` (`bookworm`), `<version>`, and `latest` (`pg16-bookworm`).
 
 ### Debian and Ubuntu (`.deb`)
 
@@ -31,8 +40,8 @@ sudo dnf install ./<file>.rpm
 Install PostgreSQL server development headers (`postgresql-server-dev-<major>` or `postgresql<major>-devel`), a C compiler, and GNU Make, then point `pg_config` to your target cluster:
 
 ```bash
-# Via PGXN
-pgxn install --pg_config /path/to/pg_config --sudo sudo pg_local_cache
+# Via PGXN (--testing pulls Beta releases)
+pgxn install --testing --pg_config /path/to/pg_config --sudo sudo pg_local_cache
 
 # Or build from source (PGXS)
 make PG_CONFIG=/path/to/pg_config && \
@@ -63,8 +72,8 @@ pg_local_cache.allow_plaintext_network = off
 ```
 
 Key constraints enforced at startup:
-- **Private key & token file permissions**: owned by the PostgreSQL OS user with mode `0600` (or `0400` for token files), or root-owned with mode `0640` readable by the PostgreSQL group.
-- **Non-loopback plaintext**: refused unless `pg_local_cache.allow_plaintext_network = on` and the auth token is at least 32 bytes.
+- **Private key & token file permissions**: `auth_token_file` requires an absolute path containing `32`–`256` base64url bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`). Token and TLS key files must be owned by the PostgreSQL OS user with mode `0600` (or `0400` for token files), or root-owned with mode `0440` (or `0640`) readable by the PostgreSQL group.
+- **Non-loopback listeners**: Every non-loopback `bind_address` (whether `tls = on` or `tls = off`) requires a configured auth token (`>= 32` bytes), and `tls = off` additionally requires `pg_local_cache.allow_plaintext_network = on`. Loopback (`127.0.0.1`) allows an empty token for local development.
 - **Server-only TLS**: omit `pg_local_cache.tls_ca_file` if you do not require client certificates (mTLS).
 
 See [Memory layout and GUCs](TECHNICAL.md#shared-memory-layout-and-gucs) before tuning budgets or `max_clients`.
@@ -121,7 +130,7 @@ If you alter a mapped table's columns or primary key via DDL, run `SELECT local_
 
 ## 5. Upgrade or uninstall
 
-Upgrading from 3.0.0 to 3.1.0 requires replacing the binary and restarting PostgreSQL; see the [upgrade guide](UPGRADING.md).
+Upgrading across 3.x releases requires replacing the binary, restarting PostgreSQL, and running `ALTER EXTENSION pg_local_cache UPDATE;`; see the [upgrade guide](UPGRADING.md).
 
 ### Uninstall
 

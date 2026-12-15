@@ -24,16 +24,21 @@ When a table is attached with `local_cache.attach_table()`, `pg_local_cache` ins
 
 > **Abort after pre-commit publication:** If a transaction aborts *after* pre-commit fence publication (for example, a deferred constraint violation or disk-full error during commit), the published invalidations stay in place. The next RESP read falls back to PostgreSQL and refills cleanly.
 
+## Negative caching and `OAT_DROP` invalidation
+
+- **Negative hits**: When a primary-key lookup misses PostgreSQL, `pg_local_cache` stores the key in slab memory with a zero-length payload (`negative_hits`). Repeated `GET`/`MGET` calls return nil from shared memory until a subsequent `INSERT` records that key as dirty and invalidates it before commit.
+- **Extension, schema, and mapping drops (`OAT_DROP`)**: In addition to table and DDL event triggers, `pglc_object_access_hook` intercepts `OAT_DROP` inside `pg_local_cache.database` when dropping `EXTENSION pg_local_cache`, its extension schema, or `local_cache.mapping`. Savepoint tracking via `RegisterSubXactCallback` cancels a pending database-mapping forget if the subtransaction rolls back, though an outer commit still applies any recorded global cache invalidation.
+
 ## Verify commit and rollback with two sessions
 
-Run `MGET` against a running instance (see the [local demo](QUICKSTART.md)) while updating row `42` in `psql`:
+Run `GET` or `MGET` against a running instance (see the [local demo](QUICKSTART.md)) while updating row `42` in `psql`:
 
 ```sql
 BEGIN;
 UPDATE public.items SET revision = revision + 1 WHERE id = 42;
 ```
 
-While the transaction is open, `MGET 'CRUD:pglc_demo.public.items:{"id":42}'` keeps returning the prior committed row (`READ COMMITTED`). Running `ROLLBACK;` leaves the warm cache entry intact; running `COMMIT;` invalidates key `42` before visibility so the next `MGET` refills from PostgreSQL.
+While the transaction is open, `GET 'CRUD:pglc_demo.public.items:{"id":42}'` keeps returning the prior committed row (`READ COMMITTED`). Running `ROLLBACK;` leaves the warm cache entry intact; running `COMMIT;` invalidates key `42` before visibility so the next `GET` or `MGET` refills from PostgreSQL.
 
 ## Deliberate bypasses and transaction boundaries
 
@@ -42,4 +47,4 @@ While the transaction is open, `MGET 'CRUD:pglc_demo.public.items:{"id":42}'` ke
 - **Oversized rows**: Payloads between `16 KiB` and `65,536` bytes cannot enter the slab arena; they still return over RESP2 from PostgreSQL without being cached.
 - **Session isolation**: RESP workers run short independent transactions under `pg_local_cache.role`. They never inherit an application session's uncommitted writes, `REPEATABLE READ` snapshot, or `SELECT ... FOR UPDATE` locks — keep those inside ordinary SQL.
 
-Check `local_cache.stats()` (`dirty_marker_fallbacks_total`, `dirty_key_limit_fallbacks`, `invalidations_total`) and `local_cache.health()` to inspect fence activity; see [Metrics and health](TECHNICAL.md#sql-api-metrics-and-health).
+Check `local_cache.stats()` (`dirty_marker_fallbacks_total`, `dirty_key_limit_fallbacks`, `invalidations`), `local_cache.metrics()` (`invalidations_total`), and `local_cache.health()` to inspect fence activity; see [Metrics and health](TECHNICAL.md#sql-api-metrics-and-health).

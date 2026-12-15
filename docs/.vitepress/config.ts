@@ -54,7 +54,7 @@ export default defineConfig({
         text: 'Protocol & Benchmarks',
         items: [
           { text: 'RESP2 Reference', link: '/resp' },
-          { text: 'Benchmarks (3.1.0)', link: '/BENCHMARKS' },
+          { text: 'Benchmarks', link: '/BENCHMARKS' },
         ],
       },
     ],

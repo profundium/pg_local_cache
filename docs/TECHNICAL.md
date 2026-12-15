@@ -1,6 +1,6 @@
 # Technical reference
 
-Internal limits, shared-memory sizing, SQL functions, RESP2 commands, and configuration GUCs for `pg_local_cache` 3.1.0. Setup steps live in [Install on PostgreSQL 14–19](INSTALL_EXISTING.md).
+Internal limits, shared-memory sizing, SQL functions, RESP2 commands, and configuration GUCs for `pg_local_cache` 3.2.x (Beta). Setup steps live in [Install on PostgreSQL 14–19](INSTALL_EXISTING.md).
 
 ## Supported tables and keys
 
@@ -17,12 +17,12 @@ After altering mapped columns or primary keys via DDL, run `SELECT local_cache.r
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./diagrams/read-path-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="./diagrams/read-path.svg">
-  <img src="./diagrams/read-path.svg" alt="pg_local_cache RESP2 MGET read path: fast-path hits, single-flight SPI misses, deferred lock queue, and enabled=off bypass" width="100%">
+  <img src="./diagrams/read-path.svg" alt="pg_local_cache RESP2 GET and MGET read path: fast-path hits, single-flight SPI misses, deferred lock queue, and enabled=off bypass" width="100%">
 </picture>
 
-1. **Key canonicalization**: Each RESP `MGET` key (`CRUD:<db>.<schema>.<table>:<json pk>`) is validated and canonicalized before lookup.
-2. **Allocation-free single-key fast path**: Single-key `MGET` lookups on a 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary key scan JSON and serialize RESP replies directly from shared memory without per-request heap allocation (`text` requires a `UTF8` database). Multi-key requests, composite/UUID/bounded-varchar keys, and non-fast cache states use the general path.
-3. **Single-flight SPI misses**: Cache misses take a bounded per-key load lease (`singleflight_wait_ms`, default `25 ms`), query PostgreSQL via SPI in a short independent transaction under `pg_local_cache.role`, and publish to shared memory only if the read fence generation still matches.
+1. **Key canonicalization**: Each RESP `GET` or `MGET` key (`CRUD:<db>.<schema>.<table>:<json pk>`) is validated and canonicalized before lookup.
+2. **Allocation-free single-key fast path**: `GET` and single-key `MGET` lookups on an unescaped canonical JSON key targeting a 1-column `int2`, `int4`, `int8`, `text`, or unbounded `varchar` primary key read and format RESP replies using worker scratch/output buffers without per-request PostgreSQL `palloc` allocation (both `text` and unbounded `varchar` require a `UTF8` database). Multi-key `MGET` requests, escaped JSON strings, composite/UUID/bounded-varchar keys, and non-fast cache states use the general path.
+3. **Single-flight SPI misses**: Cache misses wait up to `singleflight_wait_ms` (default `25 ms`) on an in-flight fill and acquire a bounded load lease (`max(1000, statement_timeout_ms × 2)`, `4,000 ms` by default), query PostgreSQL via SPI in a short independent transaction under `pg_local_cache.role`, and publish to shared memory only if the read fence generation still matches.
 
 ### Deferred misses when `AccessShareLock` is busy
 
@@ -34,7 +34,7 @@ Before entering SPI on a miss, the worker requests `AccessShareLock` on the sour
 
 ## Transaction consistency
 
-See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write/rollback trace. Mapped tables receive three `ALWAYS` triggers (`_statement_guard`, `_row_invalidate`, `_truncate_invalidate`) and two database event triggers (`_ddl_invalidate`, `_sql_drop_invalidate`). Pre-commit dirty markers block concurrent fills from publishing stale snapshots; `ROLLBACK` before pre-commit discards transaction-local dirty keys without touching warm cache entries.
+See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write/rollback trace. Mapped tables receive three `ALWAYS` triggers (`_statement_guard`, `_row_invalidate`, `_truncate_invalidate`) and two database event triggers (`_ddl_invalidate`, `_sql_drop_invalidate`), plus a postmaster `OAT_DROP` object-access hook (`pglc_object_access_hook` with `RegisterSubXactCallback` subtransaction tracking) that catches drops of the extension, its schema, or `local_cache.mapping`. Pre-commit dirty markers block concurrent fills from publishing stale snapshots; `ROLLBACK` before pre-commit discards transaction-local dirty keys without touching warm cache entries.
 
 ## Shared memory layout and GUCs
 
@@ -44,9 +44,9 @@ See [Commit-fenced cache invalidation](cache-invalidation.md) for the full write
   <img src="./diagrams/slab-arena.svg" alt="pg_local_cache partitioned shared-memory architecture: descriptors, 64 KiB slab pages (256 B to 16 KiB), and CRC32C payload frames" width="100%">
 </picture>
 
-At postmaster startup, `pg_local_cache` preallocates all descriptors, hash buckets, dirty markers, and worker/client structures inside `pg_local_cache.memory_budget_mb` (default `384` MiB). Admission failures and evictions never allocate beyond that budget; uncached rows fall back to PostgreSQL.
+At postmaster startup, `pg_local_cache` preallocates all descriptors, hash buckets, dirty markers, and worker shared structures inside `pg_local_cache.memory_budget_mb` (default `384` MiB); per-client RESP socket read/write buffers are allocated as clients connect. Admission failures and evictions never allocate beyond the shared-memory budget; uncached misses query PostgreSQL.
 
-- **Descriptors vs arena bytes**: `cache_entries` (default `262144`) bounds descriptor structs (`<= 128 B` each), reserving at least half of `memory_budget_mb` for 64 KiB slab pages (block classes `256 B` through `16 KiB`). Negative hits store keys only.
+- **Descriptors vs arena bytes**: `cache_entries` (default `262144`) bounds descriptor structs (`<= 128 B` each); default sizing aims to leave at least half of `memory_budget_mb` for 64 KiB slab pages (block classes `256 B` through `16 KiB`), though custom `cache_entries` settings are bounded only by fitting inside `memory_budget_mb`. Negative hits store key-only slab entries with zero-length value payloads.
 - **Payload size split**: Rows whose encoded payload fits within **8 KiB** (`8,156` bytes of serialized JSON plus a 36-byte payload header; entries whose `key + value` exceeds `8 KiB` use the `16 KiB` slab class) live in the slab arena; larger rows up to **65,536 bytes** bypass shared cache and stream directly from PostgreSQL over RESP.
 - **Partitioning**: `lock_partitions` (default `64`, power of two `16`–`256`) splits locks, open-addressed indexes (`64` max probes), dirty markers, and arenas. Small budgets scale partitions down toward 32 descriptors/partition with a 16-partition floor.
 - **Automatic dirty-marker sizing (`-1`)**: `min(16384, max(1024, floor(cache_entries / 4)))` entries and `min(16, max(1, floor(memory_budget_mb / 25)))` MiB of marker key memory.
@@ -63,9 +63,9 @@ Every setting except `pg_local_cache.enabled` (`SIGHUP`) is `PGC_POSTMASTER` and
 | `pg_local_cache.database` | `postgres` | Target database name | Restart |
 | `pg_local_cache.role` | `local_cache_worker` | Non-superuser `LOGIN` role | Restart |
 | `pg_local_cache.allow_superuser` | `off` | `on` / `off` (dev only) | Restart |
-| `pg_local_cache.auth_token_file` | empty | Mode `0400` / `0600` token file | Restart |
-| `pg_local_cache.auth_token` | empty | Inline token (dev only) | Restart |
-| `pg_local_cache.allow_plaintext_network` | `off` | `on` / `off` (non-loopback requires >= 32 B token) | Restart |
+| `pg_local_cache.auth_token_file` | empty | Absolute path to `32`–`256` B base64url token (`0400`/`0600`) | Restart |
+| `pg_local_cache.auth_token` | empty | Inline token (`32`–`1024` B off-loopback, dev only) | Restart |
+| `pg_local_cache.allow_plaintext_network` | `off` | `on` / `off` (off-loopback `tls=off` opt-in; still needs token) | Restart |
 | `pg_local_cache.tls` | `off` | `on` / `off` (requires OpenSSL) | Restart |
 | `pg_local_cache.tls_cert_file` | empty | Server PEM certificate | Restart |
 | `pg_local_cache.tls_key_file` | empty | Server PEM private key (`0600` / `0640`) | Restart |
@@ -93,18 +93,18 @@ Each worker enforces soft `RLIMIT_NOFILE >= min(max_clients, max_clients_per_wor
 ## RESP2 command surface
 
 - **Key format**: `CRUD:<db>.<schema>.<table>:<json pk>`
-- **Data commands**: `MGET` (1–1,024 keys; 65,536 B max request; 66,560 B max reply), `SET`, and `DEL` (write commands require `p_writable => true` on `attach_table` and execute SPI `INSERT`/`DELETE`).
+- **Data commands**: `GET` (single key), `MGET` (1–1,024 keys; 65,536 B max request; 66,560 B max reply), `SET`, and `DEL` (write commands require `p_writable => true` on `attach_table` and execute SPI `INSERT`/`DELETE`).
 - **Control & diagnostics**: `AUTH [username] <token>` (5 consecutive failures close the connection), `INVALIDATE <scope>` (`CRUD`, `CRUD:<db>`, `CRUD:<db>.<schema>.<table>`, or single key), `STAT` / `STATS`, `PING`, `ECHO`, `HELLO 2`, `INFO`, `QUIT`, `CLIENT SETINFO|SETNAME|GETNAME|ID`, `COMMAND`, `SELECT 0`.
 
 ## Security model
 
 - RESP TLS is configured solely via `pg_local_cache.tls_*`, independent of PostgreSQL `ssl_*`.
-- Non-loopback plaintext requires explicit `pg_local_cache.allow_plaintext_network = on` and a token `>= 32` bytes.
+- Non-loopback listeners (both `tls = on` and `tls = off`) require a configured auth token (`>= 32` bytes; `auth_token_file` uses `32`–`256` base64url characters). Non-loopback plaintext (`tls = off`) also requires explicit `pg_local_cache.allow_plaintext_network = on`. Loopback allows an empty token when unconfigured.
 - All RESP clients share the single configured PostgreSQL `pg_local_cache.role` (`NOSUPERUSER` enforced unless `allow_superuser = on`); per-client PostgreSQL RBAC is not evaluated on RESP connections.
 
 ## Cache kill switch
 
-Setting `pg_local_cache.enabled = off` and reloading via `pg_ctl reload` / `SELECT pg_reload_conf()` disables shared-memory cache reads asynchronously at RESP command boundaries. `MGET` falls back to PostgreSQL; `SET` and `DEL` continue writing through SQL. Re-enabling increments the global cache epoch before workers resume serving cached rows.
+Setting `pg_local_cache.enabled = off` and reloading via `pg_ctl reload` / `SELECT pg_reload_conf()` disables shared-memory cache reads asynchronously at RESP command boundaries. `GET` and `MGET` fall back to PostgreSQL; `SET` and `DEL` continue writing through SQL. Re-enabling increments the global cache epoch before workers resume serving cached rows.
 
 ## SQL API, metrics, and health
 
@@ -115,9 +115,9 @@ All functions live in schema `local_cache` with `REVOKE ALL ... FROM PUBLIC`:
 - `local_cache.reconcile_table(regclass) -> jsonb`, `local_cache.reconcile_all() -> integer`
 - `local_cache.invalidate(namespace text) -> bigint`
 - `local_cache.health() -> jsonb` — reports `ready`, `workers_running`, `workers_configured`, `cache_enabled`, and mapping convergence.
-- `local_cache.stats() -> jsonb` & `local_cache.metrics() -> TABLE (...)` (40 typed `bigint` columns).
+- `local_cache.stats() -> jsonb` & `local_cache.metrics() -> TABLE (...)` (`40` core typed `bigint` columns; newer fast-path, slab-arena, and dirty-marker breakdown fields are exposed in `stats()` and RESP `STAT`).
 
-Key 3.1.0 telemetry fields in `stats()` / `metrics()` / RESP `STAT`:
+Selected telemetry fields in `stats()` / RESP `STAT` (with core columns also in `metrics()`):
 
 | Group | Fields |
 |---|---|
