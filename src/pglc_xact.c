@@ -46,6 +46,9 @@ static bool local_global_fallback = false;
 static bool local_bump_config = false;
 static bool local_attached_table_touched = false;
 static bool local_has_global_dirty_record = false;
+static bool local_forget_database_relations = false;
+static Oid	local_forget_database_oid = InvalidOid;
+static SubTransactionId local_forget_database_subid = InvalidSubTransactionId;
 
 #define PGLC_LOCAL_DIRTY_HASH_INITIAL_SIZE 64
 #define PGLC_LOCAL_DIRTY_HASH_RECREATE_ENTRY_THRESHOLD \
@@ -319,6 +322,18 @@ pglc_collect_global(bool bump_config)
 		local_bump_config = true;
 }
 
+void
+pglc_collect_database_drop(Oid database_oid)
+{
+	pglc_collect_global(true);
+	if (!local_forget_database_relations)
+	{
+		local_forget_database_relations = true;
+		local_forget_database_oid = database_oid;
+		local_forget_database_subid = GetCurrentSubTransactionId();
+	}
+}
+
 static bool
 local_has_global_dirty(void)
 {
@@ -396,6 +411,9 @@ reset_local_dirty(void)
 	local_bump_config = false;
 	local_attached_table_touched = false;
 	local_has_global_dirty_record = false;
+	local_forget_database_relations = false;
+	local_forget_database_oid = InvalidOid;
+	local_forget_database_subid = InvalidSubTransactionId;
 }
 
 static PgLocalCacheRelationState *
@@ -832,6 +850,15 @@ pglc_finish_dirty(bool committed)
 	if (local_dirty_published || !committed)
 	{
 		ordered = ordered_local_dirty_entries(&count);
+		if (local_dirty_published && committed &&
+			local_forget_database_relations &&
+			OidIsValid(local_forget_database_oid))
+		{
+			LWLockAcquire(pglc_shared->registry_lock, LW_EXCLUSIVE);
+			pglc_cache_forget_database_relations_locked(
+				local_forget_database_oid);
+			LWLockRelease(pglc_shared->registry_lock);
+		}
 		if (local_dirty_published && bump_config)
 		{
 			(void) pglc_atomic_fetch_add_checked(
@@ -956,6 +983,24 @@ pglc_xact_callback(XactEvent event, void *arg)
 			break;
 		default:
 			break;
+	}
+}
+
+void
+pglc_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+					  SubTransactionId parentSubid, void *arg)
+{
+	if (!local_forget_database_relations)
+		return;
+	if (event == SUBXACT_EVENT_COMMIT_SUB &&
+		local_forget_database_subid == mySubid)
+		local_forget_database_subid = parentSubid;
+	else if (event == SUBXACT_EVENT_ABORT_SUB &&
+			 local_forget_database_subid == mySubid)
+	{
+		local_forget_database_relations = false;
+		local_forget_database_oid = InvalidOid;
+		local_forget_database_subid = InvalidSubTransactionId;
 	}
 }
 

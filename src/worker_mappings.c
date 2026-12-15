@@ -28,6 +28,13 @@ static uint64 worker_retry_generation = 0;
 static bool worker_mappings_incomplete = false;
 
 static bool reload_mappings(uint64 target_generation);
+static bool local_cache_mapping_exists(void);
+static void finish_mapping_reload(uint64 target_generation,
+								  uint64 mapping_count,
+								  uint64 configured_mapping_count);
+static void load_active_mappings(uint64 target_generation,
+								 uint64 *mapping_count_out,
+								 uint64 *configured_mapping_count_out);
 
 void
 maybe_reload_mappings(void)
@@ -97,6 +104,37 @@ prepare_kept_plan(const char *query, int nargs, Oid *types)
 }
 
 static bool
+local_cache_mapping_exists(void)
+{
+	Oid			ns_oid = get_namespace_oid("local_cache", true);
+
+	return OidIsValid(ns_oid) &&
+		OidIsValid(get_relname_relid("mapping", ns_oid));
+}
+
+static void
+finish_mapping_reload(uint64 target_generation, uint64 mapping_count,
+					  uint64 configured_mapping_count)
+{
+	worker_mapping_generation = target_generation;
+	if (mapping_count != configured_mapping_count)
+	{
+		pg_atomic_fetch_add_u64(
+			&pglc_shared->mapping_reload_incomplete_retries, 1);
+		set_worker_mapping_generation(0);
+		worker_retry_generation = target_generation;
+	}
+	else
+	{
+		set_worker_mapping_generation(target_generation);
+		worker_retry_generation = 0;
+	}
+	set_worker_mappings_incomplete(mapping_count != configured_mapping_count);
+	worker_next_mapping_retry = worker_mappings_incomplete ?
+		TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 1000) : 0;
+}
+
+static bool
 reload_mappings(uint64 target_generation)
 {
 	MemoryContext old_context = CurrentMemoryContext;
@@ -109,21 +147,69 @@ reload_mappings(uint64 target_generation)
 
 	PG_TRY();
 	{
-		int			result;
-		uint64		row;
-		uint64		mapping_count;
-		uint64		configured_mapping_count;
-		PgLocalCacheMapping *new_mappings;
-		HeapTuple	count_tuple;
-		TupleDesc	count_desc;
-		bool		count_is_null;
-		const char *mapping_query;
+		uint64		mapping_count = 0;
+		uint64		configured_mapping_count = 0;
 
 		transaction_context = begin_spi_transaction(pglc_statement_timeout_ms);
 		free_mapping_plans();
 		worker_mappings = NULL;
 		worker_mapping_count = 0;
 		MemoryContextReset(mapping_context);
+
+		if (local_cache_mapping_exists())
+			load_active_mappings(target_generation, &mapping_count,
+								 &configured_mapping_count);
+
+		commit_spi_transaction(transaction_context);
+		finish_mapping_reload(target_generation, mapping_count,
+							  configured_mapping_count);
+		success = true;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *error_data;
+
+		MemoryContextSwitchTo(old_context);
+		error_data = CopyErrorData();
+		FlushErrorState();
+		if (error_data->elevel >= FATAL || ProcDiePending)
+			ReThrowError(error_data);
+		disable_all_timeouts(false);
+		QueryCancelPending = false;
+		abort_spi_transaction(old_context);
+		pg_atomic_fetch_add_u64(&pglc_shared->mapping_reload_failures, 1);
+		free_mapping_plans();
+		MemoryContextReset(mapping_context);
+		worker_mappings = NULL;
+		worker_mapping_count = 0;
+		set_worker_mapping_generation(0);
+		set_worker_mappings_incomplete(true);
+		worker_retry_generation = target_generation;
+		worker_next_mapping_retry =
+			TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 1000);
+		ereport(LOG,
+				(errmsg("pg_local_cache mappings are unavailable: %s",
+						error_data->message)));
+		FreeErrorData(error_data);
+	}
+	PG_END_TRY();
+	MemoryContextReset(reload_context);
+	return success;
+}
+
+static void
+load_active_mappings(uint64 target_generation, uint64 *mapping_count_out,
+					 uint64 *configured_mapping_count_out)
+{
+	int			result;
+	uint64		row;
+	uint64		mapping_count = 0;
+	uint64		configured_mapping_count = 0;
+	PgLocalCacheMapping *new_mappings;
+	HeapTuple	count_tuple;
+	TupleDesc	count_desc;
+	bool		count_is_null;
+	const char *mapping_query;
 
 		result = SPI_execute(
 			"SELECT count(*) FROM ("
@@ -563,54 +649,6 @@ reload_mappings(uint64 target_generation)
 			MemoryContextSwitchTo(query_old_context);
 		}
 
-		commit_spi_transaction(transaction_context);
-		worker_mapping_generation = target_generation;
-		if (mapping_count != configured_mapping_count)
-		{
-			pg_atomic_fetch_add_u64(
-				&pglc_shared->mapping_reload_incomplete_retries, 1);
-			set_worker_mapping_generation(0);
-			worker_retry_generation = target_generation;
-		}
-		else
-		{
-			set_worker_mapping_generation(target_generation);
-			worker_retry_generation = 0;
-		}
-		set_worker_mappings_incomplete(
-			mapping_count != configured_mapping_count);
-		worker_next_mapping_retry = worker_mappings_incomplete ?
-			TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 1000) : 0;
-		success = true;
-	}
-	PG_CATCH();
-	{
-		ErrorData  *error_data;
-
-		MemoryContextSwitchTo(old_context);
-		error_data = CopyErrorData();
-		FlushErrorState();
-		if (error_data->elevel >= FATAL || ProcDiePending)
-			ReThrowError(error_data);
-		disable_all_timeouts(false);
-		QueryCancelPending = false;
-		abort_spi_transaction(old_context);
-		pg_atomic_fetch_add_u64(&pglc_shared->mapping_reload_failures, 1);
-		free_mapping_plans();
-		MemoryContextReset(mapping_context);
-		worker_mappings = NULL;
-		worker_mapping_count = 0;
-		set_worker_mapping_generation(0);
-		set_worker_mappings_incomplete(true);
-		worker_retry_generation = target_generation;
-		worker_next_mapping_retry =
-			TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 1000);
-		ereport(LOG,
-				(errmsg("pg_local_cache mappings are unavailable: %s",
-						error_data->message)));
-		FreeErrorData(error_data);
-	}
-	PG_END_TRY();
-	MemoryContextReset(reload_context);
-	return success;
+	*mapping_count_out = mapping_count;
+	*configured_mapping_count_out = configured_mapping_count;
 }

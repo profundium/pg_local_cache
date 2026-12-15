@@ -216,6 +216,43 @@ bind_address_is_loopback(const char *address)
 }
 
 static void
+validate_private_file_permissions(const struct stat *file_stat,
+								  const char *label,
+								  FILE *open_file)
+{
+	uid_t		server_uid = geteuid();
+	mode_t		mode;
+
+	if (!S_ISREG(file_stat->st_mode))
+	{
+		if (open_file != NULL)
+			FreeFile(open_file);
+		ereport(FATAL,
+				(errmsg("pg_local_cache %s must be a regular file", label),
+				 errhint("Use a regular file owned by the PostgreSQL server user or root.")));
+	}
+	if (file_stat->st_uid != server_uid && file_stat->st_uid != 0)
+	{
+		if (open_file != NULL)
+			FreeFile(open_file);
+		ereport(FATAL,
+				(errmsg("pg_local_cache %s must be owned by the PostgreSQL server user or root",
+						label),
+				 errhint("Change the file owner to the PostgreSQL server user or root.")));
+	}
+	mode = file_stat->st_mode;
+	if ((file_stat->st_uid == server_uid && (mode & (S_IRWXG | S_IRWXO)) != 0) ||
+		(file_stat->st_uid == 0 && (mode & (S_IWGRP | S_IXGRP | S_IRWXO)) != 0))
+	{
+		if (open_file != NULL)
+			FreeFile(open_file);
+		ereport(FATAL,
+				(errmsg("pg_local_cache %s permissions are too broad", label),
+				 errhint("Use mode 0600 or 0400 for a server-owned file, or 0440 for a root-owned file.")));
+	}
+}
+
+static void
 load_auth_token(void)
 {
 	const char *inline_token =
@@ -239,26 +276,25 @@ load_auth_token(void)
 		if (token_file[0] != '/')
 			ereport(FATAL,
 					(errmsg("pg_local_cache.auth_token_file must be an absolute path")));
-		if (lstat(token_file, &file_stat) != 0)
+		if (stat(token_file, &file_stat) != 0)
 			ereport(FATAL,
 					(errmsg("could not stat pg_local_cache auth token file \"%s\": %m",
 							token_file)));
-		if (!S_ISREG(file_stat.st_mode))
-			ereport(FATAL,
-					(errmsg("pg_local_cache auth token file must be a regular file")));
-		if (file_stat.st_uid != geteuid())
-			ereport(FATAL,
-					(errmsg("pg_local_cache auth token file must be owned by the RESP worker operating-system user")));
-		if ((file_stat.st_mode & (S_IRWXG | S_IRWXO)) != 0)
-			ereport(FATAL,
-					(errmsg("pg_local_cache auth token file permissions are too broad"),
-					 errhint("Use mode 0600 or 0400.")));
+		validate_private_file_permissions(&file_stat, "auth token file", NULL);
 
 		file = AllocateFile(token_file, "r");
 		if (file == NULL)
 			ereport(FATAL,
 					(errmsg("could not open pg_local_cache auth token file \"%s\": %m",
 							token_file)));
+		if (fstat(fileno(file), &file_stat) != 0)
+		{
+			FreeFile(file);
+			ereport(FATAL,
+					(errmsg("could not stat opened pg_local_cache auth token file \"%s\": %m",
+							token_file)));
+		}
+		validate_private_file_permissions(&file_stat, "auth token file", file);
 		buffer = palloc0(PGLC_AUTH_TOKEN_FILE_MAX + 3);
 		length = fread(buffer, 1, PGLC_AUTH_TOKEN_FILE_MAX + 2, file);
 		if (length == 0)
@@ -367,30 +403,13 @@ static void
 check_tls_key_file_permissions(const char *path)
 {
 	struct stat statbuf;
-	uid_t		server_uid = geteuid();
-	mode_t		mode;
 
 	if (stat(path, &statbuf) < 0)
 		ereport(FATAL,
 				(errcode_for_file_access(),
 				 errmsg("could not stat pg_local_cache TLS private key file: %m"),
 				 errhint("Set pg_local_cache.tls_key_file to a regular file readable by the PostgreSQL server user.")));
-	if (!S_ISREG(statbuf.st_mode))
-		ereport(FATAL,
-				(errmsg("pg_local_cache TLS private key file must be a regular file"),
-				 errhint("Use a regular file owned by the PostgreSQL server user or root.")));
-	if (statbuf.st_uid != server_uid && statbuf.st_uid != 0)
-		ereport(FATAL,
-				(errmsg("pg_local_cache TLS private key file must be owned by the PostgreSQL server user or root"),
-				 errhint("Change the file owner to the PostgreSQL server user or root.")));
-
-	mode = statbuf.st_mode;
-	if ((statbuf.st_uid == server_uid && (mode & (S_IRWXG | S_IRWXO)) != 0) ||
-		(statbuf.st_uid == 0 &&
-		 (mode & (S_IWGRP | S_IXGRP | S_IRWXO)) != 0))
-		ereport(FATAL,
-				(errmsg("pg_local_cache TLS private key file permissions are too permissive"),
-				 errhint("For a server-owned key, remove all group and other permissions; for a root-owned key, allow at most root and group read.")));
+	validate_private_file_permissions(&statbuf, "TLS private key file", NULL);
 }
 
 static void

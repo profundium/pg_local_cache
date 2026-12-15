@@ -330,6 +330,54 @@ release_relation_identity_pin(PgLocalCacheRelationState *state)
 	state->identity_pins--;
 }
 
+void
+pglc_cache_forget_database_relations_locked(Oid database_oid)
+{
+	for (;;)
+	{
+		PgLocalCacheRelationKey keys[64];
+		Size		count = 0;
+		HASH_SEQ_STATUS seq;
+		PgLocalCacheRelationState *state;
+		Size		index;
+
+		hash_seq_init(&seq, pglc_relation_hash);
+		while ((state = hash_seq_search(&seq)) != NULL)
+		{
+			if (state->key.database_oid != database_oid)
+				continue;
+			state->pending_forget = true;
+			if (state->identity_pins == 0 &&
+				pg_atomic_read_u64(
+					&pglc_relation_slots[state->slot].dirty_writers) == 0)
+			{
+				keys[count++] = state->key;
+				if (count == lengthof(keys))
+				{
+					hash_seq_term(&seq);
+					break;
+				}
+			}
+		}
+		if (count == 0)
+			break;
+		for (index = 0; index < count; index++)
+		{
+			state = hash_search(pglc_relation_hash, &keys[index],
+								HASH_FIND, NULL);
+			if (state != NULL && state->pending_forget &&
+				state->identity_pins == 0 &&
+				pg_atomic_read_u64(
+					&pglc_relation_slots[state->slot].dirty_writers) == 0)
+			{
+				release_relation_slot(state);
+				(void) hash_search(pglc_relation_hash, &keys[index],
+								   HASH_REMOVE, NULL);
+			}
+		}
+	}
+}
+
 bool
 pglc_resolve_mapping_slot(PgLocalCacheMapping *mapping)
 {

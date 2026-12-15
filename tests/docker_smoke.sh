@@ -878,7 +878,7 @@ try:
                 last = helper.mget_one(client, key(rejected_schema))
             except helper.RespError as error:
                 last = error
-                if "unknown KVik table mapping" in str(error):
+                if "unknown table mapping" in str(error):
                     break
             time.sleep(0.05)
         else:
@@ -1272,6 +1272,171 @@ compose exec -T postgres \
     --set ON_ERROR_STOP=1 --command "SELECT pg_reload_conf()" >/dev/null
 
 check_auth_framing
+
+# Verify symlinked auth_token_file via real container entrypoint and DROP EXTENSION invalidation + slot cleanup.
+compose run --rm -T --no-deps --entrypoint bash postgres -eu <<'SH'
+printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/docker-entrypoint.sh
+chmod +x /usr/local/bin/docker-entrypoint.sh
+
+tok='smoke_entrypoint_token_abcdefghijklmnopqrstuvwxyz012345'
+printf '%s\n' "$tok" > /tmp/root_440.tok
+chown root:root /tmp/root_440.tok
+chmod 0440 /tmp/root_440.tok
+ln -sf /tmp/root_440.tok /tmp/root_440.link
+
+env -u PGPASSWORD -u PGHOST -u PGPORT -u PGDATABASE \
+    PG_LOCAL_CACHE_AUTH_TOKEN_FILE=/tmp/root_440.link \
+    PG_LOCAL_CACHE_ALLOW_PLAINTEXT_NETWORK=on \
+    /usr/local/bin/pg_local_cache_entrypoint postgres
+
+[ ! -L /run/pg_local_cache/auth_token ]
+[ "$(stat -c '%a:%U' /run/pg_local_cache/auth_token)" = "600:postgres" ]
+[ "$(cat /run/pg_local_cache/auth_token)" = "$tok" ]
+
+cp /tmp/root_440.tok /tmp/host_600.tok
+chown 1001:1001 /tmp/host_600.tok
+chmod 0600 /tmp/host_600.tok
+env -u PGPASSWORD -u PGHOST -u PGPORT -u PGDATABASE \
+    PG_LOCAL_CACHE_AUTH_TOKEN_FILE=/tmp/host_600.tok \
+    PG_LOCAL_CACHE_ALLOW_PLAINTEXT_NETWORK=on \
+    /usr/local/bin/pg_local_cache_entrypoint postgres
+[ "$(stat -c '%a:%U' /run/pg_local_cache/auth_token)" = "600:postgres" ]
+
+cp /tmp/root_440.tok /tmp/pg_440.tok
+chown postgres:postgres /tmp/pg_440.tok
+chmod 0440 /tmp/pg_440.tok
+ln -sf /tmp/pg_440.tok /tmp/pg_440.link
+if env -u PGPASSWORD -u PGHOST -u PGPORT -u PGDATABASE \
+    PG_LOCAL_CACHE_AUTH_TOKEN_FILE=/tmp/pg_440.link \
+    PG_LOCAL_CACHE_ALLOW_PLAINTEXT_NETWORK=on \
+    /usr/local/bin/pg_local_cache_entrypoint postgres 2>/dev/null; then
+    echo "expected entrypoint to reject non-root 0440 token symlink" >&2
+    exit 1
+fi
+SH
+
+compose exec -T postgres \
+    psql --username postgres --dbname "$database" --no-psqlrc \
+    --set ON_ERROR_STOP=1 --set worker_role="$worker_role" <<'SQL'
+CREATE TABLE public.pglc_drop_ext_smoke (id bigint PRIMARY KEY, value text NOT NULL);
+INSERT INTO public.pglc_drop_ext_smoke VALUES (1, 'before-drop');
+GRANT SELECT ON public.pglc_drop_ext_smoke TO :"worker_role";
+SELECT local_cache.attach_table('public.pglc_drop_ext_smoke'::regclass, false, 'drop-ext-smoke');
+SQL
+
+PG_LOCAL_CACHE_AUTH_TOKEN="$auth_token" \
+PG_LOCAL_CACHE_RESP_PORT="$cache_host_port" \
+PGDATABASE="$database" \
+MISMATCH_DB="$mismatch_database" \
+WORKER_ROLE="$worker_role" \
+PG_LOCAL_CACHE_PSQL="$psql_wrapper" \
+    python3 -B - <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.getcwd(), "tests"))
+import pipeline_integration as helper
+
+key = helper.crud_key("pglc_drop_ext_smoke", 1)
+psql_cmd = os.environ["PG_LOCAL_CACHE_PSQL"]
+database = os.environ["PGDATABASE"]
+mismatch_db = os.environ["MISMATCH_DB"]
+worker_role = os.environ["WORKER_ROLE"]
+
+
+def run_sql(db, sql):
+    return subprocess.run(
+        [psql_cmd, "--dbname", db, "--no-psqlrc", "--tuples-only", "--no-align",
+         "--set", "ON_ERROR_STOP=1", "--command", sql],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+client = helper.RespConnection()
+try:
+    expected = {"id": 1, "value": "before-drop"}
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            got = client.command("GET", key)
+            assert isinstance(got, bytes) and json.loads(got) == expected, got
+            break
+        except helper.RespError as error:
+            if "unknown table mapping" not in str(error) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+    # Unrelated database schema/extension drop must not invalidate configured DB cache.
+    hits_before = int(run_sql(database, "SELECT cache_hits_total FROM local_cache.metrics();"))
+    run_sql(mismatch_db, "CREATE SCHEMA IF NOT EXISTS local_cache; DROP SCHEMA local_cache CASCADE;")
+    assert json.loads(client.command("GET", key)) == expected
+    hits_after = int(run_sql(database, "SELECT cache_hits_total FROM local_cache.metrics();"))
+    assert hits_after > hits_before, f"expected cache hit after unrelated DB schema drop: {hits_before} -> {hits_after}"
+
+    run_sql(database, "BEGIN; DROP EXTENSION pg_local_cache; ROLLBACK;")
+    assert json.loads(client.command("GET", key)) == expected
+
+    # Savepoint rollback of DROP EXTENSION must preserve active relation_states slots.
+    run_sql(database, "BEGIN; SAVEPOINT sp_drop; DROP EXTENSION pg_local_cache; ROLLBACK TO SAVEPOINT sp_drop; COMMIT;")
+    assert int(run_sql(database, "SELECT relation_states FROM local_cache.metrics();")) >= 1
+    assert json.loads(client.command("GET", key)) == expected
+
+    run_sql(database, "DROP EXTENSION pg_local_cache;")
+
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            res_get = client.command("GET", key)
+            res_mget = client.command("MGET", key)
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"stale data served after DROP EXTENSION: GET={res_get!r} MGET={res_mget!r}"
+                )
+            time.sleep(0.02)
+        except helper.RespError as error:
+            assert "unknown table mapping" in str(error), error
+            break
+    try:
+        client.command("MGET", key)
+        raise AssertionError("MGET unexpectedly succeeded after DROP EXTENSION")
+    except helper.RespError as error:
+        assert "unknown table mapping" in str(error), error
+
+    # Recreating and dropping across cycles must release relation_states slots.
+    for cycle in range(3):
+        nspace = f"drop-ext-cycle-{cycle}"
+        run_sql(
+            database,
+            f"CREATE EXTENSION pg_local_cache; "
+            f"GRANT USAGE ON SCHEMA local_cache TO {worker_role}; "
+            f"GRANT SELECT ON local_cache.mapping TO {worker_role};",
+        )
+        states_before = int(run_sql(database, "SELECT relation_states FROM local_cache.metrics();"))
+        assert states_before == 0, f"expected 0 leaked relation_states on cycle {cycle}, got {states_before}"
+        run_sql(
+            database,
+            f"SELECT local_cache.attach_table('public.pglc_drop_ext_smoke'::regclass, false, '{nspace}');",
+        )
+        cycle_deadline = time.monotonic() + 10
+        while True:
+            try:
+                assert json.loads(client.command("GET", key)) == expected
+                break
+            except helper.RespError as error:
+                if "unknown table mapping" not in str(error) or time.monotonic() >= cycle_deadline:
+                    raise
+                time.sleep(0.02)
+        states_after = int(run_sql(database, "SELECT relation_states FROM local_cache.metrics();"))
+        assert states_after >= 1, f"expected >= 1 relation_state after attach on cycle {cycle}, got {states_after}"
+        run_sql(database, "DROP EXTENSION pg_local_cache;")
+finally:
+    client.close()
+PY
 
 printf 'docker smoke test passed (PostgreSQL %s, RESP %s)\n' \
     "$postgres_host_port" "$cache_host_port"

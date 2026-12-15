@@ -125,7 +125,7 @@ def main() -> None:
                     assert isinstance(value, list) and len(value) == 1
                     break
                 except Exception as error:
-                    if "unknown KVik table mapping" not in str(error):
+                    if "unknown table mapping" not in str(error):
                         raise
                     if time.monotonic() >= deadline:
                         raise

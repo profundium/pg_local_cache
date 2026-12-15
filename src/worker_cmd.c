@@ -93,13 +93,15 @@ static void ensure_mapping_current(const PgLocalCacheMapping *mapping);
 static char *command_mget_one(PgLocalCacheMapping *mapping,
 								  const char *canonical, Datum *key_values,
 								  TimestampTz deadline,
+								  const char *deadline_error,
 								  bool waiter_already_counted,
 								  bool *relation_locked,
 								  Size *response_length);
 static char *command_mget(PgLocalCacheClient *client,
 						  PgLocalCacheRespArg *args, int argc,
 						  Size request_length,
-						  Size *response_length);
+						  Size *response_length,
+						  bool single_reply);
 static char *command_set(PgLocalCacheMapping *mapping, const char *raw_key,
 							 const PgLocalCacheRespArg *value_arg,
 							 Size *response_length);
@@ -273,6 +275,14 @@ execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int
 			&pglc_shared->stats_shards[worker_slot].client_dels, 1);
 		return command_delete(mapping, raw_key, response_length);
 	}
+	if (pglc_resp_arg_equals(&args[0], "GET"))
+	{
+		if (argc != 2)
+			return pglc_resp_error("ERR wrong number of arguments",
+								  response_length);
+		return command_mget(client, args, argc, request_length,
+						response_length, true);
+	}
 	if (pglc_resp_arg_equals(&args[0], "MGET"))
 	{
 		if (argc < 2)
@@ -282,7 +292,7 @@ execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int
 			return pglc_resp_error("ERR MGET accepts at most 1024 keys",
 								  response_length);
 		return command_mget(client, args, argc, request_length,
-						response_length);
+						response_length, false);
 	}
 
 	if (pglc_resp_arg_equals(&args[0], "PING"))
@@ -430,7 +440,7 @@ execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int
 				}
 				if (invalidate_mapping == NULL)
 					return pglc_resp_error(invalidate_error != NULL ?
-						invalidate_error : "ERR unknown KVik cache scope",
+						invalidate_error : "ERR unknown cache scope",
 						response_length);
 				count = pglc_cache_invalidate_namespace(MyDatabaseId,
 											   invalidate_mapping->nspace);
@@ -485,7 +495,7 @@ resolve_wire_key(const PgLocalCacheRespArg *wire_key,
 			if (wire_key->data[prefix_length] != '{' ||
 				wire_key->data[wire_key->len - 1] != '}')
 			{
-				*error = "ERR KVik key must end with a primary-key JSON object";
+				*error = "ERR key must end with a primary-key JSON object";
 				return false;
 			}
 			*mapping = candidate;
@@ -499,9 +509,9 @@ resolve_wire_key(const PgLocalCacheRespArg *wire_key,
 			if (wire_key->len < database_prefix_length ||
 				memcmp(wire_key->data, database_prefix,
 					   database_prefix_length) != 0)
-				*error = "ERR KVik key targets a different database";
+				*error = "ERR key targets a different database";
 			else
-				*error = "ERR unknown KVik table mapping";
+				*error = "ERR unknown table mapping";
 		}
 		return false;
 	}
@@ -648,7 +658,7 @@ row_json_validate(PgLocalCacheMapping *mapping, Jsonb *row,
 		char	   *expected;
 		char	   *actual;
 
-		/* KVik permits the payload to omit PK fields; the wire key supplies them. */
+		/* Wire payloads may omit PK fields; the wire key supplies them. */
 		if (json_value == NULL)
 			continue;
 		input = jsonb_key_value_as_cstring(
@@ -731,13 +741,15 @@ fast_path_mapping_shape_supported(const PgLocalCacheMapping *mapping)
 }
 
 bool
-try_fast_mget_hit(PgLocalCacheClient *client, PgLocalCacheRespArg *args,
+try_fast_read_hit(PgLocalCacheClient *client, PgLocalCacheRespArg *args,
 				  int argc)
 {
 	const PgLocalCacheRespArg *wire_key;
 	Size		database_length;
 	Size		database_prefix_length;
 	bool		database_prefix_matches;
+	bool		is_get;
+	bool		is_mget;
 	int			i;
 
 #ifdef PGLC_TEST_HOOKS
@@ -745,11 +757,16 @@ try_fast_mget_hit(PgLocalCacheClient *client, PgLocalCacheRespArg *args,
 	if (pglc_test_pause_configured())
 		return false;
 #endif
-	if (argc <= 0 || !pglc_resp_arg_equals(&args[0], "MGET"))
+	if (argc <= 0)
+		return false;
+	is_get = pglc_resp_arg_equals(&args[0], "GET");
+	is_mget = !is_get && pglc_resp_arg_equals(&args[0], "MGET");
+	if (!is_get && !is_mget)
 		return false;
 	if (argc != 2)
 	{
-		note_fast_path_fallback(PGLC_FAST_PATH_FALLBACK_MULTI_KEY);
+		if (is_mget)
+			note_fast_path_fallback(PGLC_FAST_PATH_FALLBACK_MULTI_KEY);
 		return false;
 	}
 	if (!client->authenticated || !pglc_cache_is_enabled() ||
@@ -873,9 +890,10 @@ try_fast_mget_hit(PgLocalCacheClient *client, PgLocalCacheRespArg *args,
 			return false;
 		}
 		available = PGLC_OUTPUT_BUFFER_MAX - client->output_used;
-		if (!pglc_resp_write_array(client->output + client->output_used,
-								   available, &response_length, 1,
-								   PGLC_RESPONSE_MAX) ||
+		if ((!is_get &&
+			 !pglc_resp_write_array(client->output + client->output_used,
+									available, &response_length, 1,
+									PGLC_RESPONSE_MAX)) ||
 			(negative ? !pglc_resp_write_null(
 				 client->output + client->output_used, available,
 				 &response_length, PGLC_RESPONSE_MAX) :
@@ -1346,6 +1364,7 @@ mget_read_one(PgLocalCacheMgetItem *item, MemoryContext result_context)
 static char *
 command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 					Datum *key_values, TimestampTz deadline,
+					const char *deadline_error,
 					bool waiter_already_counted,
 					bool *relation_locked,
 					Size *response_length)
@@ -1372,7 +1391,7 @@ command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 	int			statement_timeout_ms = pglc_statement_timeout_ms;
 
 	if (deadline != 0 && GetCurrentTimestamp() >= deadline)
-		return pglc_resp_error("ERR MGET deadline exceeded", response_length);
+		return pglc_resp_error(deadline_error, response_length);
 
 	cache_enabled = pglc_cache_is_enabled();
 	if (cache_enabled)
@@ -1415,7 +1434,7 @@ command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 			PgLocalCacheLoadClaim claim;
 
 			if (deadline != 0 && GetCurrentTimestamp() >= deadline)
-				return pglc_resp_error("ERR MGET deadline exceeded", response_length);
+				return pglc_resp_error(deadline_error, response_length);
 			claim = pglc_cache_claim_load(mapping, canonical, &token, &load_id);
 
 			if (claim == PGLC_LOAD_OWNER)
@@ -1501,7 +1520,7 @@ command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 		{
 			if (owns_load)
 				pglc_cache_release_load(mapping, canonical, &token, load_id);
-			return pglc_resp_error("ERR MGET deadline exceeded", response_length);
+			return pglc_resp_error(deadline_error, response_length);
 		}
 		statement_timeout_ms = (int) Min((long) pglc_statement_timeout_ms,
 										 remaining_ms);
@@ -1620,9 +1639,11 @@ command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 
 static char *
 command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
-			Size request_length, Size *response_length)
+			Size request_length, Size *response_length, bool single_reply)
 {
 	int			key_count = argc - 1;
+	const char *deadline_error = single_reply ?
+		"ERR GET deadline exceeded" : "ERR MGET deadline exceeded";
 	TimestampTz deadline = client->retrying_deferred_miss ?
 		client->deferred_deadline : TimestampTzPlusMilliseconds(
 			GetCurrentTimestamp(), pglc_statement_timeout_ms);
@@ -1681,7 +1702,8 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 		pg_atomic_fetch_add_u64(
 			&pglc_shared->stats_shards[worker_slot].client_mget_keys,
 			(uint64) key_count);
-	response_size = 1 + mget_decimal_digits((Size) key_count) + 2;
+	response_size = single_reply ?
+		0 : (1 + mget_decimal_digits((Size) key_count) + 2);
 	for (key_index = 0; key_index < item_count; key_index++)
 	{
 		PgLocalCacheMgetItem *item = &items[key_index];
@@ -1879,7 +1901,7 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 			}
 			item->response_element = command_mget_one(
 				item->mapping, item->canonical, item->key_values,
-				deadline, true, &single_relation_locked,
+				deadline, deadline_error, true, &single_relation_locked,
 				&item->response_element_length);
 			if (single_relation_locked)
 			{
@@ -1916,15 +1938,14 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 
 		mget_release_claims(items, item_count);
 		deferred_result = enqueue_deferred_miss(client, request_length,
-											deadline);
+											deadline, single_reply);
 		if (deferred_result == PGLC_DEFERRED_QUEUED)
 		{
 			*response_length = 0;
 			return NULL;
 		}
 		if (deferred_result == PGLC_DEFERRED_EXPIRED)
-			return pglc_resp_error("ERR MGET deadline exceeded",
-								  response_length);
+			return pglc_resp_error(deadline_error, response_length);
 		return pglc_resp_error("ERR busy: relation locked, retry",
 							  response_length);
 	}
@@ -1939,17 +1960,18 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 		}
 		return pglc_resp_error(failure_code == 2 ?
 							   "ERR response exceeds limit" :
-							   "ERR MGET deadline exceeded",
+							   deadline_error,
 							   response_length);
 	}
 	if (GetCurrentTimestamp() >= deadline)
 	{
 		mget_release_claims(items, item_count);
-		return pglc_resp_error("ERR MGET deadline exceeded", response_length);
+		return pglc_resp_error(deadline_error, response_length);
 	}
 
 	initStringInfo(&response);
-	appendStringInfo(&response, "*%d\r\n", key_count);
+	if (!single_reply)
+		appendStringInfo(&response, "*%d\r\n", key_count);
 	for (key_index = 0; key_index < key_count; key_index++)
 	{
 		PgLocalCacheMgetItem *item = &items[slot_items[key_index]];

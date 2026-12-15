@@ -14,6 +14,7 @@ temp=$(mktemp -d)
 chmod 0755 "$temp"
 cluster_data="/var/lib/postgresql/$PG/ci"
 token_file="$cluster_data/pglc.token"
+token_link="$cluster_data/pglc.token.link"
 pg_bindir="/usr/lib/postgresql/$PG/bin"
 pg_config="$pg_bindir/pg_config"
 psql="$pg_bindir/psql"
@@ -86,6 +87,7 @@ GRANT USAGE ON SCHEMA public TO local_cache_test_app;
 SQL
 pg_ctlcluster "$PG" ci stop
 install -o postgres -g postgres -m 0600 /dev/null "$token_file"
+ln -s pglc.token "$token_link"
 auth_token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 printf '%s\n' "$auth_token" >"$token_file"
 cat >>/etc/postgresql/"$PG"/ci/postgresql.conf <<'CONF'
@@ -110,7 +112,7 @@ pg_local_cache.database = 'postgres'
 pg_local_cache.role = 'local_cache_worker'
 pg_local_cache.port = 6390
 pg_local_cache.bind_address = '127.0.0.1'
-pg_local_cache.auth_token_file = '$token_file'
+pg_local_cache.auth_token_file = '$token_link'
 pg_local_cache.workers = 1
 pg_local_cache.cache_entries = 512
 pg_local_cache.max_clients = 16
@@ -249,7 +251,7 @@ pg_local_cache.database = 'postgres'
 pg_local_cache.role = 'local_cache_worker'
 pg_local_cache.port = 6391
 pg_local_cache.bind_address = '127.0.0.1'
-pg_local_cache.auth_token_file = '$token_file'
+pg_local_cache.auth_token_file = '$token_link'
 pg_local_cache.workers = 1
 pg_local_cache.cache_entries = 512
 pg_local_cache.max_clients = 16
@@ -292,7 +294,7 @@ pg_local_cache.database = 'postgres'
 pg_local_cache.role = 'local_cache_worker'
 pg_local_cache.port = 6391
 pg_local_cache.bind_address = '0.0.0.0'
-pg_local_cache.auth_token_file = '$token_file'
+pg_local_cache.auth_token_file = '$token_link'
 pg_local_cache.workers = 1
 pg_local_cache.cache_entries = 512
 pg_local_cache.max_clients = 16
@@ -314,7 +316,7 @@ pg_local_cache.database = 'postgres'
 pg_local_cache.role = 'local_cache_worker'
 pg_local_cache.port = 6391
 pg_local_cache.bind_address = '127.0.0.1'
-pg_local_cache.auth_token_file = '$token_file'
+pg_local_cache.auth_token_file = '$token_link'
 pg_local_cache.workers = 1
 pg_local_cache.cache_entries = 512
 pg_local_cache.max_clients = 16

@@ -23,7 +23,7 @@ APP_PASSWORD = os.environ.get("PG_LOCAL_CACHE_TEST_APP_PASSWORD", "")
 APP_HOST = os.environ.get("PG_LOCAL_CACHE_TEST_APP_HOST", "127.0.0.1")
 
 SAFE_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]{0,62}\Z")
-KVIK_STAT_NAMES = {
+RESP_STAT_NAMES = {
     "store_size",
     "store_memory",
     "client_connect",
@@ -121,6 +121,12 @@ def mget_one(client: RespClient, key: str) -> object:
     response = client.command("MGET", key)
     assert isinstance(response, list) and len(response) == 1, response
     return response[0]
+
+
+def get_one(client: RespClient, key: str) -> object:
+    response = client.command("GET", key)
+    assert not isinstance(response, list), response
+    return response
 
 
 def sql_identifier(value: str) -> str:
@@ -462,7 +468,54 @@ def main() -> None:
         ) == "OK"
         identity_row = wait_for_json(client, identity_key)
         assert identity_row == {"id": 42, "base": 9, "doubled": 18}, identity_row
+
+        # Single-key GET uses bulk-string framing, fast-path warm hits, negative
+        # hits, SQL invalidation, and arity/mapping validation.
+        assert client.command("INVALIDATE", identity_key) >= 0
+        cold_get = get_one(client, identity_key)
+        assert isinstance(cold_get, str) and json.loads(cold_get) == {
+            "id": 42,
+            "base": 9,
+            "doubled": 18,
+        }, cold_get
+        before_fast_get = stat(client)
+        warm_get = get_one(client, identity_key)
+        assert warm_get == cold_get, warm_get
+        after_fast_get = stat(client)
+        assert after_fast_get["fast_path_hits"] > before_fast_get["fast_path_hits"], (
+            before_fast_get,
+            after_fast_get,
+        )
+        missing_identity_key = single_key(identity_table, 9_000_000_001)
+        assert get_one(client, missing_identity_key) is None
+        before_neg_get = stat(client)
+        assert get_one(client, missing_identity_key) is None
+        after_neg_get = stat(client)
+        assert after_neg_get["negative_hits"] > before_neg_get["negative_hits"], (
+            before_neg_get,
+            after_neg_get,
+        )
+        admin_sql(
+            f"UPDATE public.{identity_table} SET base = 11 WHERE id = 42"
+        )
+        updated_get = get_one(client, identity_key)
+        assert isinstance(updated_get, str) and json.loads(updated_get) == {
+            "id": 42,
+            "base": 11,
+            "doubled": 22,
+        }, updated_get
         assert client.command("DEL", identity_key) == 1
+        assert get_one(client, identity_key) is None
+        assert_resp_error(client, "wrong number of arguments", "GET")
+        assert_resp_error(
+            client, "wrong number of arguments", "GET", identity_key, key_one
+        )
+        assert_resp_error(
+            client,
+            "unknown table mapping",
+            "GET",
+            f"CRUD:{PGDATABASE}.public.missing_{suffix}:{{\"id\":1}}",
+        )
 
         # Cached JSON depends on type output semantics.  Renaming an enum value
         # must fence the old JSON even though the mapped table itself is not DDL'd.
@@ -485,7 +538,7 @@ def main() -> None:
         )
         assert wait_for_json(client, enum_key)["state"] == "new_label"
 
-        # KVik's exact/table/database/global invalidation scopes all force a
+        # Exact, table, database, and global invalidation scopes all force a
         # fresh read while preserving the transactional source of truth.
         table_scope = f"CRUD:{PGDATABASE}.public.{table}"
         assert_invalidation_refills(client, key_one, key_one, "row-one")
@@ -570,11 +623,11 @@ def main() -> None:
             crud_key(table, 100, 100),
         )
 
-        # STAT exposes the full documented KVik vocabulary alongside native
-        # metrics; aliases that have exact native equivalents stay equal.
+        # STAT exposes both standard alias names and native metrics; aliases
+        # that have exact native equivalents stay equal.
         final_stats = stat(client)
-        assert KVIK_STAT_NAMES.issubset(final_stats), sorted(
-            KVIK_STAT_NAMES.difference(final_stats)
+        assert RESP_STAT_NAMES.issubset(final_stats), sorted(
+            RESP_STAT_NAMES.difference(final_stats)
         )
         assert final_stats["store_size"] == (
             final_stats["positive_entries"] + final_stats["negative_entries"]
@@ -584,7 +637,7 @@ def main() -> None:
         assert final_stats["cache_evict"] == final_stats["evictions"]
         assert final_stats["sql_gets"] == final_stats["database_reads"]
 
-        print("whole-row/KVik integration test passed")
+        print("whole-row integration test passed")
     finally:
         if client is not None:
             client.close()
