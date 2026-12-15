@@ -3,7 +3,7 @@
 
 Name:           %{sname}_%{pgmajorversion}
 # x-release-please-start-version
-Version:        3.1.1
+Version:        3.2.0
 # x-release-please-end
 Release:        1%{?dist}
 Summary:        Transaction-aware PostgreSQL primary-key row cache

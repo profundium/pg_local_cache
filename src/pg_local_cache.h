@@ -18,7 +18,7 @@
 #include "resp_limits.h"
 
 /* x-release-please-start-version */
-#define PGLC_VERSION "3.1.1"
+#define PGLC_VERSION "3.2.0"
 /* x-release-please-end */
 #ifndef PGLC_BUILD_ID
 #error "PGLC_BUILD_ID must be supplied by the build"

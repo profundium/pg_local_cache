@@ -4,6 +4,23 @@ All notable changes to pg_local_cache are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0](https://github.com/profundium/pg_local_cache/compare/v3.1.1...v3.2.0) (2026-12-15)
+
+
+### Features
+
+* harden worker IO, drop invalidation, secret handling, and add GET ([#40](https://github.com/profundium/pg_local_cache/issues/40)) ([41b4d1d](https://github.com/profundium/pg_local_cache/commit/41b4d1d0af017b037256b22471f0879d16285eff))
+
+
+### Bug Fixes
+
+* include explicit PG headers in split C modules for PG 19 ([82d8aa3](https://github.com/profundium/pg_local_cache/commit/82d8aa35858a5a7082742d243bb7ee7a435f9789))
+
+
+### Documentation
+
+* position v3.2.0 as beta and rewrite README ([#46](https://github.com/profundium/pg_local_cache/issues/46)) ([53ff639](https://github.com/profundium/pg_local_cache/commit/53ff6397cddf626677daa600f0ac9312184034ba))
+
 ## [Unreleased]
 
 ## [3.1.1] - 2026-12-06
