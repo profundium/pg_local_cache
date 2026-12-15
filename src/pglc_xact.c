@@ -720,12 +720,93 @@ begin_global_fence(void)
 #endif
 }
 
+static bool
+fallback_unreserved_keys_to_relations(
+	PgLocalCacheLocalDirtyEntry **ordered, Size count)
+{
+	Size		index;
+	bool		fallback_ok = true;
+
+	LWLockAcquire(pglc_shared->registry_lock, LW_EXCLUSIVE);
+	for (index = 0; index < count; index++)
+	{
+		PgLocalCacheLocalDirtyEntry *local = ordered[index];
+
+		if (local->key.kind == PGLC_DIRTY_KEY &&
+			!local->shared_marker_reserved &&
+			!reserve_relation_handle_locked(local))
+		{
+			fallback_ok = false;
+			break;
+		}
+	}
+	LWLockRelease(pglc_shared->registry_lock);
+	return fallback_ok;
+}
+
+static uint64
+publish_dirty_partition_entries(PgLocalCacheLocalDirtyEntry **ordered,
+								Size count)
+{
+	Size		index;
+	uint64		invalidated = 0;
+
+	for (index = 0; index < count; index++)
+		if (ordered[index]->shared_relation_reserved)
+			begin_relation_fence(ordered[index]);
+
+	index = 0;
+	while (index < count)
+	{
+		uint32		partition = local_dirty_partition(ordered[index]);
+		Size		end = index;
+
+		if (partition == UINT32_MAX)
+			break;
+		while (end < count &&
+			   local_dirty_partition(ordered[end]) == partition)
+			end++;
+		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
+		for (; index < end; index++)
+		{
+			PgLocalCacheLocalDirtyEntry *local = ordered[index];
+			PgLocalCacheCacheEntry *entry;
+
+			if (!local->shared_entry_reserved)
+				continue;
+			entry = get_cache_entry_with_cached_hash(local->key.database_oid,
+											local->relation_oid,
+											local->key.nspace,
+											local->key.key,
+											local->shared_slot,
+											local->shared_slot_generation,
+											false,
+											local->key.key_len,
+											local->cache_key_hash,
+											local->partition);
+			Assert(entry != NULL && entry->dirty_writers > 0);
+			if (entry != NULL)
+			{
+				entry->valid = false;
+				entry->loading = false;
+				entry->load_id++;
+				entry->version = next_entry_generation(partition);
+			}
+		}
+		pglc_partition_lock_release(partition);
+	}
+	for (index = 0; index < count; index++)
+		if (ordered[index]->shared_relation_fence_published)
+			invalidated++;
+
+	return invalidated;
+}
+
 static void
 pglc_publish_dirty(void)
 {
 	PgLocalCacheLocalDirtyEntry **ordered;
 	Size		count;
-	Size		index;
 	uint64		invalidated = 0;
 	uint64		table_invalidated = 0;
 	bool		global_fallback;
@@ -736,27 +817,9 @@ pglc_publish_dirty(void)
 	global_fallback = local_has_global_dirty();
 	if (!global_fallback && !resolve_and_pin_relations())
 		global_fallback = true;
-	if (!global_fallback && !reserve_key_entries(ordered, count))
-	{
-		bool		fallback_ok = true;
-
-		LWLockAcquire(pglc_shared->registry_lock, LW_EXCLUSIVE);
-		for (index = 0; index < count; index++)
-		{
-			PgLocalCacheLocalDirtyEntry *local = ordered[index];
-
-			if (local->key.kind == PGLC_DIRTY_KEY &&
-				!local->shared_marker_reserved &&
-				!reserve_relation_handle_locked(local))
-			{
-				fallback_ok = false;
-				break;
-			}
-		}
-		LWLockRelease(pglc_shared->registry_lock);
-		if (!fallback_ok)
-			global_fallback = true;
-	}
+	if (!global_fallback && !reserve_key_entries(ordered, count) &&
+		!fallback_unreserved_keys_to_relations(ordered, count))
+		global_fallback = true;
 	resolve_and_pin_forget_relations();
 
 	if (global_fallback)
@@ -766,56 +829,8 @@ pglc_publish_dirty(void)
 	}
 	else
 	{
-		for (index = 0; index < count; index++)
-			if (ordered[index]->shared_relation_reserved)
-				begin_relation_fence(ordered[index]);
-
-		index = 0;
-		while (index < count)
-		{
-			uint32		partition = local_dirty_partition(ordered[index]);
-			Size		end = index;
-
-			if (partition == UINT32_MAX)
-				break;
-			while (end < count &&
-				   local_dirty_partition(ordered[end]) == partition)
-				end++;
-			pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-			for (; index < end; index++)
-			{
-				PgLocalCacheLocalDirtyEntry *local = ordered[index];
-				PgLocalCacheCacheEntry *entry;
-
-				if (!local->shared_entry_reserved)
-					continue;
-				entry = get_cache_entry_with_cached_hash(local->key.database_oid,
-											local->relation_oid,
-											local->key.nspace,
-											local->key.key,
-											local->shared_slot,
-											local->shared_slot_generation,
-											false,
-											local->key.key_len,
-											local->cache_key_hash,
-											local->partition);
-				Assert(entry != NULL && entry->dirty_writers > 0);
-				if (entry != NULL)
-				{
-					entry->valid = false;
-					entry->loading = false;
-					entry->load_id++;
-					entry->version = next_entry_generation(partition);
-				}
-			}
-			pglc_partition_lock_release(partition);
-		}
-		for (index = 0; index < count; index++)
-			if (ordered[index]->shared_relation_fence_published)
-			{
-				invalidated++;
-				table_invalidated++;
-			}
+		invalidated = publish_dirty_partition_entries(ordered, count);
+		table_invalidated = invalidated;
 	}
 
 	local_dirty_published = true;
@@ -835,11 +850,98 @@ pglc_publish_dirty(void)
 }
 
 static void
+finish_dirty_fences(PgLocalCacheLocalDirtyEntry **ordered, Size count)
+{
+	Size		index;
+
+	if (local_global_fallback)
+	{
+		advance_global_version_locked();
+		(void) pg_atomic_fetch_sub_u64(
+			&pglc_shared->global_dirty_writers, 1);
+#ifdef PGLC_TEST_HOOKS
+		pglc_test_pause_at("after_global_finish");
+#endif
+	}
+	for (index = 0; index < count; index++)
+		if (ordered[index]->shared_relation_fence_published)
+		{
+			PgLocalCacheRelationSlot *slot =
+				&pglc_relation_slots[ordered[index]->shared_slot];
+
+			(void) pglc_atomic_fetch_add_checked(&slot->version, 1);
+			(void) pglc_atomic_fetch_sub_checked(&slot->dirty_writers, 1);
+#ifdef PGLC_TEST_HOOKS
+			pglc_test_pause_at("after_relation_finish");
+#endif
+		}
+}
+
+static void
+release_dirty_key_reservations(PgLocalCacheLocalDirtyEntry **ordered,
+							   Size count, bool committed)
+{
+	Size		index = 0;
+
+	while (index < count)
+	{
+		uint32		partition = local_dirty_partition(ordered[index]);
+		Size		end = index;
+
+		if (partition == UINT32_MAX)
+			break;
+		while (end < count &&
+			   local_dirty_partition(ordered[end]) == partition)
+			end++;
+		pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
+		for (; index < end; index++)
+		{
+			PgLocalCacheLocalDirtyEntry *local = ordered[index];
+			PgLocalCacheCacheEntry *entry;
+
+			if (!local->shared_marker_reserved)
+				continue;
+			if (local->shared_entry_reserved)
+			{
+				entry = get_cache_entry_with_cached_hash(
+										local->key.database_oid,
+										local->relation_oid,
+										local->key.nspace,
+										local->key.key,
+										local->shared_slot,
+										local->shared_slot_generation,
+										false,
+										local->key.key_len,
+										local->cache_key_hash,
+										local->partition);
+				if (entry != NULL && entry->dirty_writers > 0)
+				{
+					entry->valid = false;
+					entry->dirty_writers--;
+				}
+			}
+			else if (local->shared_marker_id != 0)
+				release_cache_marker(partition,
+									 local->shared_marker_id,
+									 local->shared_marker_generation);
+			local->shared_marker_reserved = false;
+			local->shared_entry_reserved = false;
+			local->shared_marker_id = 0;
+			local->shared_marker_generation = 0;
+		}
+		pglc_partition_lock_release(partition);
+	}
+	LWLockAcquire(pglc_shared->registry_lock, LW_EXCLUSIVE);
+	release_relation_handles_locked(local_dirty_published &&
+									committed);
+	LWLockRelease(pglc_shared->registry_lock);
+}
+
+static void
 pglc_finish_dirty(bool committed)
 {
 	PgLocalCacheLocalDirtyEntry **ordered = NULL;
 	Size		count = 0;
-	Size		index;
 	bool		bump_config = committed && local_bump_config;
 
 	if (local_dirty_count == 0 && !local_global_fallback && !local_bump_config)
@@ -865,79 +967,8 @@ pglc_finish_dirty(bool committed)
 				&pglc_shared->config_generation, 1);
 			bump_config = false;
 		}
-		if (local_global_fallback)
-		{
-			advance_global_version_locked();
-			(void) pg_atomic_fetch_sub_u64(
-				&pglc_shared->global_dirty_writers, 1);
-#ifdef PGLC_TEST_HOOKS
-			pglc_test_pause_at("after_global_finish");
-#endif
-		}
-		for (index = 0; index < count; index++)
-			if (ordered[index]->shared_relation_fence_published)
-			{
-				PgLocalCacheRelationSlot *slot =
-					&pglc_relation_slots[ordered[index]->shared_slot];
-
-				(void) pglc_atomic_fetch_add_checked(&slot->version, 1);
-				(void) pglc_atomic_fetch_sub_checked(&slot->dirty_writers, 1);
-#ifdef PGLC_TEST_HOOKS
-				pglc_test_pause_at("after_relation_finish");
-#endif
-			}
-		index = 0;
-		while (index < count)
-		{
-			uint32		partition = local_dirty_partition(ordered[index]);
-			Size		end = index;
-
-			if (partition == UINT32_MAX)
-				break;
-			while (end < count &&
-				   local_dirty_partition(ordered[end]) == partition)
-				end++;
-			pglc_partition_lock_acquire(partition, LW_EXCLUSIVE);
-			for (; index < end; index++)
-			{
-				PgLocalCacheLocalDirtyEntry *local = ordered[index];
-				PgLocalCacheCacheEntry *entry;
-
-				if (!local->shared_marker_reserved)
-					continue;
-				if (local->shared_entry_reserved)
-				{
-					entry = get_cache_entry_with_cached_hash(
-											local->key.database_oid,
-											local->relation_oid,
-											local->key.nspace,
-											local->key.key,
-											local->shared_slot,
-											local->shared_slot_generation,
-											false,
-											local->key.key_len,
-											local->cache_key_hash,
-											local->partition);
-					if (entry != NULL && entry->dirty_writers > 0)
-					{
-						entry->valid = false;
-						entry->dirty_writers--;
-					}
-				}
-				else if (local->shared_marker_id != 0)
-					release_cache_marker(partition,
-										 local->shared_marker_id,
-										 local->shared_marker_generation);
-				local->shared_marker_reserved = false;
-				local->shared_entry_reserved = false;
-				local->shared_marker_id = 0;
-				local->shared_marker_generation = 0;
-			}
-			pglc_partition_lock_release(partition);
-		}
-		LWLockAcquire(pglc_shared->registry_lock, LW_EXCLUSIVE);
-		release_relation_handles_locked(local_dirty_published && committed);
-		LWLockRelease(pglc_shared->registry_lock);
+		finish_dirty_fences(ordered, count);
+		release_dirty_key_reservations(ordered, count, committed);
 	}
 	if (bump_config)
 		(void) pglc_atomic_fetch_add_checked(
@@ -1107,14 +1138,13 @@ collect_tuple_key(FunctionCallInfo fcinfo, TriggerData *trigger_data,
 								  metadata->key_types,
 								  metadata->output_functions,
 								  canonical, sizeof(canonical), &canonical_len))
-		goto relation_fallback;
+	{
+		pglc_collect_relation(MyDatabaseId, relation_oid, nspace);
+		return;
+	}
 
 	pglc_collect_key(MyDatabaseId,
 					relation_oid, nspace, canonical);
-	return;
-
-relation_fallback:
-	pglc_collect_relation(MyDatabaseId, relation_oid, nspace);
 }
 
 Datum

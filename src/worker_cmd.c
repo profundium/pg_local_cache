@@ -33,6 +33,20 @@
 #include "pglc_worker_internal.h"
 #include "row_payload.h"
 
+typedef enum PgLocalCacheMgetFailureCode
+{
+	PGLC_MGET_FAIL_NONE = 0,
+	PGLC_MGET_FAIL_DEADLINE = 1,
+	PGLC_MGET_FAIL_RESPONSE_LIMIT = 2
+} PgLocalCacheMgetFailureCode;
+
+typedef enum PgLocalCacheMgetLookupResult
+{
+	PGLC_MGET_LOOKUP_MISS,
+	PGLC_MGET_LOOKUP_HIT,
+	PGLC_MGET_LOOKUP_STALE
+} PgLocalCacheMgetLookupResult;
+
 typedef struct PgLocalCacheMgetItem
 {
 	PgLocalCacheMapping *mapping;
@@ -90,13 +104,6 @@ static bool cached_row_json(PgLocalCacheMapping *mapping,
 							const char *payload, Size payload_length,
 							char **json, Size *json_length);
 static void ensure_mapping_current(const PgLocalCacheMapping *mapping);
-static char *command_mget_one(PgLocalCacheMapping *mapping,
-								  const char *canonical, Datum *key_values,
-								  TimestampTz deadline,
-								  const char *deadline_error,
-								  bool waiter_already_counted,
-								  bool *relation_locked,
-								  Size *response_length);
 static char *command_mget(PgLocalCacheClient *client,
 						  PgLocalCacheRespArg *args, int argc,
 						  Size request_length,
@@ -194,107 +201,106 @@ worker_stats_json(void)
 }
 
 static char *
-execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
-					  Size request_length, Size *response_length,
-					  bool *close_after)
+command_auth(PgLocalCacheClient *client, const PgLocalCacheRespArg *args,
+			 int argc, Size *response_length, bool *close_after)
 {
+	const PgLocalCacheRespArg *token;
+	bool		username_matches = true;
+
+	if (argc != 2 && argc != 3)
+		return pglc_resp_error("ERR wrong number of arguments for AUTH",
+							  response_length);
+	if (argc == 3)
+	{
+		const char *expected_username =
+			(pglc_role != NULL && pglc_role[0] != '\0') ?
+			pglc_role : "default";
+		Size		expected_length = strlen(expected_username);
+
+		username_matches =
+			args[1].len == expected_length &&
+			memcmp(args[1].data, expected_username, expected_length) == 0;
+	}
+	token = &args[argc - 1];
+	if (username_matches && constant_time_token_equals(token))
+	{
+		client->authenticated = true;
+		client->authentication_failures = 0;
+		return pglc_resp_simple("OK", response_length);
+	}
+	client->authenticated = false;
+	client->authentication_failures++;
+	pg_atomic_fetch_add_u64(&pglc_shared->authentication_failures, 1);
+	if (client->authentication_failures >= PGLC_MAX_AUTH_FAILURES)
+		*close_after = true;
+	return pglc_resp_error("WRONGPASS invalid authentication token",
+						  response_length);
+}
+
+static char *
+command_invalidate(const PgLocalCacheRespArg *args, int argc,
+				   Size *response_length)
+{
+	char	   *scope;
+	const char *database_name = pglc_database;
 	char	   *raw_key;
 	char	   *key_error;
+	char	   *canonical;
+	Datum		key_values[PGLC_MAX_KEY_COLUMNS];
 	PgLocalCacheMapping *mapping;
-	bool		is_delete;
-	bool		is_set;
+	uint64		count;
+	int			i;
 
-	if (argc == 0)
-		return pglc_resp_error("ERR empty command", response_length);
-
-	if (pglc_resp_arg_equals(&args[0], "AUTH"))
-	{
-		const PgLocalCacheRespArg *token;
-		bool		username_matches = true;
-
-		if (argc != 2 && argc != 3)
-			return pglc_resp_error("ERR wrong number of arguments for AUTH",
-								  response_length);
-		if (argc == 3)
-		{
-			const char *expected_username =
-				(pglc_role != NULL && pglc_role[0] != '\0') ?
-				pglc_role : "default";
-			Size		expected_length = strlen(expected_username);
-
-			username_matches =
-				args[1].len == expected_length &&
-				memcmp(args[1].data, expected_username, expected_length) == 0;
-		}
-		token = &args[argc - 1];
-		if (username_matches && constant_time_token_equals(token))
-		{
-			client->authenticated = true;
-			client->authentication_failures = 0;
-			return pglc_resp_simple("OK", response_length);
-		}
-		client->authenticated = false;
-		client->authentication_failures++;
-		pg_atomic_fetch_add_u64(&pglc_shared->authentication_failures, 1);
-		if (client->authentication_failures >= PGLC_MAX_AUTH_FAILURES)
-			*close_after = true;
-		return pglc_resp_error("WRONGPASS invalid authentication token",
+	if (argc != 2 || args[1].len == 0 ||
+		args[1].len >= PGLC_REQUEST_MAX ||
+		memchr(args[1].data, '\0', args[1].len) != NULL)
+		return pglc_resp_error("ERR INVALIDATE expects one cache scope",
 							  response_length);
+	scope = pnstrdup(args[1].data, args[1].len);
+	pg_verifymbstr(scope, args[1].len, false);
+	if (strcmp(scope, "CRUD") == 0)
+	{
+		count = pglc_cache_invalidate_all();
+		return pglc_resp_integer((int64) count, response_length);
 	}
-
-	if (!client->authenticated)
-		return pglc_resp_error("NOAUTH Authentication required",
-							  response_length);
-
-#ifdef PGLC_TEST_HOOKS
-	if (argc == 1 &&
-		pglc_resp_arg_equals(&args[0],
-							 "PGLC_TEST_LAST_REQUEST_PALLOC_COUNT"))
-		return pglc_resp_integer((int64) client->test_last_request_palloc_count,
-							 response_length);
-#endif
-
-	/* Keep the dominant cache commands at the front of the dispatch path. */
-	is_set = pglc_resp_arg_equals(&args[0], "SET");
-	is_delete = !is_set && pglc_resp_arg_equals(&args[0], "DEL");
-	if (is_set || is_delete)
+	if (strcmp(scope, psprintf("CRUD:%s", database_name)) == 0)
 	{
-		if ((is_set && argc != 3) ||
-			(is_delete && argc != 2))
-			return pglc_resp_error("ERR wrong number of arguments",
-								  response_length);
-		if (!resolve_wire_key(&args[1], &mapping, &raw_key, &key_error))
+		count = pglc_cache_invalidate_database(MyDatabaseId);
+		return pglc_resp_integer((int64) count, response_length);
+	}
+	if (strncmp(scope, "CRUD:", 5) != 0)
+		return pglc_resp_error("ERR invalid CRUD cache scope", response_length);
+
+	key_error = NULL;
+	if (resolve_wire_key(&args[1], &mapping, &raw_key, &key_error))
+	{
+		if (!canonicalize_key(mapping, raw_key, key_values, &canonical,
+							  &key_error))
 			return pglc_resp_error(key_error, response_length);
-		if (is_set)
-		{
-			pg_atomic_fetch_add_u64(
-				&pglc_shared->stats_shards[worker_slot].client_sets, 1);
-			return command_set(mapping, raw_key, &args[2], response_length);
-		}
-		pg_atomic_fetch_add_u64(
-			&pglc_shared->stats_shards[worker_slot].client_dels, 1);
-		return command_delete(mapping, raw_key, response_length);
-	}
-	if (pglc_resp_arg_equals(&args[0], "GET"))
-	{
-		if (argc != 2)
-			return pglc_resp_error("ERR wrong number of arguments",
-								  response_length);
-		return command_mget(client, args, argc, request_length,
-						response_length, true);
-	}
-	if (pglc_resp_arg_equals(&args[0], "MGET"))
-	{
-		if (argc < 2)
-			return pglc_resp_error("ERR wrong number of arguments",
-								  response_length);
-		if (argc > PGLC_MGET_MAX_KEYS + 1)
-			return pglc_resp_error("ERR MGET accepts at most 1024 keys",
-								  response_length);
-		return command_mget(client, args, argc, request_length,
-						response_length, false);
+		count = pglc_cache_invalidate_key(mapping, canonical);
+		return pglc_resp_integer((int64) count, response_length);
 	}
 
+	for (i = 0; i < worker_mapping_count; i++)
+	{
+		char	   *table_scope = psprintf("CRUD:%s.%s.%s", database_name,
+										  worker_mappings[i].schema_name,
+										  worker_mappings[i].relation_name);
+
+		if (strcmp(scope, table_scope) != 0)
+			continue;
+		count = pglc_cache_invalidate_namespace(MyDatabaseId,
+												   worker_mappings[i].nspace);
+		return pglc_resp_integer((int64) count, response_length);
+	}
+	return pglc_resp_error(key_error != NULL ?
+						   key_error : "ERR unknown cache scope", response_length);
+}
+
+static char *
+execute_protocol_command(const PgLocalCacheRespArg *args, int argc,
+						 Size *response_length, bool *close_after)
+{
 	if (pglc_resp_arg_equals(&args[0], "PING"))
 	{
 		if (argc == 1)
@@ -387,72 +393,82 @@ execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int
 		return pglc_resp_bulk(json, strlen(json), response_length);
 	}
 	if (pglc_resp_arg_equals(&args[0], "INVALIDATE"))
-	{
-		char	   *scope;
-		const char *database_name = pglc_database;
-		char	   *raw_invalidate_key = NULL;
-		char	   *invalidate_error = NULL;
-		char	   *canonical = NULL;
-		Datum		key_values[PGLC_MAX_KEY_COLUMNS];
-		PgLocalCacheMapping *invalidate_mapping = NULL;
-		uint64		count;
-
-		if (argc != 2 || args[1].len == 0 ||
-			args[1].len >= PGLC_REQUEST_MAX ||
-			memchr(args[1].data, '\0', args[1].len) != NULL)
-			return pglc_resp_error("ERR INVALIDATE expects one cache scope",
-								  response_length);
-		scope = pnstrdup(args[1].data, args[1].len);
-		pg_verifymbstr(scope, args[1].len, false);
-		if (strcmp(scope, "CRUD") == 0)
-			count = pglc_cache_invalidate_all();
-		else if (strcmp(scope, psprintf("CRUD:%s", database_name)) == 0)
-			count = pglc_cache_invalidate_database(MyDatabaseId);
-		else if (strncmp(scope, "CRUD:", 5) == 0)
-		{
-			if (resolve_wire_key(&args[1], &invalidate_mapping,
-								 &raw_invalidate_key, &invalidate_error))
-			{
-				if (!canonicalize_key(invalidate_mapping, raw_invalidate_key,
-									  key_values, &canonical,
-									  &invalidate_error))
-					return pglc_resp_error(invalidate_error, response_length);
-				count = pglc_cache_invalidate_key(invalidate_mapping, canonical);
-			}
-			else
-			{
-				int			i;
-
-				count = 0;
-				for (i = 0; i < worker_mapping_count; i++)
-				{
-					char	   *table_scope;
-
-					table_scope = psprintf("CRUD:%s.%s.%s",
-							database_name, worker_mappings[i].schema_name,
-							worker_mappings[i].relation_name);
-
-					if (strcmp(scope, table_scope) == 0)
-					{
-						invalidate_mapping = &worker_mappings[i];
-						break;
-					}
-				}
-				if (invalidate_mapping == NULL)
-					return pglc_resp_error(invalidate_error != NULL ?
-						invalidate_error : "ERR unknown cache scope",
-						response_length);
-				count = pglc_cache_invalidate_namespace(MyDatabaseId,
-											   invalidate_mapping->nspace);
-			}
-		}
-		else
-			return pglc_resp_error("ERR invalid CRUD cache scope",
-								  response_length);
-		return pglc_resp_integer((int64) count, response_length);
-	}
+		return command_invalidate(args, argc, response_length);
 
 	return pglc_resp_error("ERR unsupported command", response_length);
+}
+
+static char *
+execute_command_inner(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
+					  Size request_length, Size *response_length,
+					  bool *close_after)
+{
+	char	   *raw_key;
+	char	   *key_error;
+	PgLocalCacheMapping *mapping;
+	bool		is_delete;
+	bool		is_set;
+
+	if (argc == 0)
+		return pglc_resp_error("ERR empty command", response_length);
+
+	if (pglc_resp_arg_equals(&args[0], "AUTH"))
+		return command_auth(client, args, argc, response_length, close_after);
+
+	if (!client->authenticated)
+		return pglc_resp_error("NOAUTH Authentication required",
+							  response_length);
+
+#ifdef PGLC_TEST_HOOKS
+	if (argc == 1 &&
+		pglc_resp_arg_equals(&args[0],
+							 "PGLC_TEST_LAST_REQUEST_PALLOC_COUNT"))
+		return pglc_resp_integer((int64) client->test_last_request_palloc_count,
+							 response_length);
+#endif
+
+	/* Keep the dominant cache commands at the front of the dispatch path. */
+	is_set = pglc_resp_arg_equals(&args[0], "SET");
+	is_delete = !is_set && pglc_resp_arg_equals(&args[0], "DEL");
+	if (is_set || is_delete)
+	{
+		if ((is_set && argc != 3) ||
+			(is_delete && argc != 2))
+			return pglc_resp_error("ERR wrong number of arguments",
+								  response_length);
+		if (!resolve_wire_key(&args[1], &mapping, &raw_key, &key_error))
+			return pglc_resp_error(key_error, response_length);
+		if (is_set)
+		{
+			pg_atomic_fetch_add_u64(
+				&pglc_shared->stats_shards[worker_slot].client_sets, 1);
+			return command_set(mapping, raw_key, &args[2], response_length);
+		}
+		pg_atomic_fetch_add_u64(
+			&pglc_shared->stats_shards[worker_slot].client_dels, 1);
+		return command_delete(mapping, raw_key, response_length);
+	}
+	if (pglc_resp_arg_equals(&args[0], "GET"))
+	{
+		if (argc != 2)
+			return pglc_resp_error("ERR wrong number of arguments",
+								  response_length);
+		return command_mget(client, args, argc, request_length,
+						response_length, true);
+	}
+	if (pglc_resp_arg_equals(&args[0], "MGET"))
+	{
+		if (argc < 2)
+			return pglc_resp_error("ERR wrong number of arguments",
+								  response_length);
+		if (argc > PGLC_MGET_MAX_KEYS + 1)
+			return pglc_resp_error("ERR MGET accepts at most 1024 keys",
+								  response_length);
+		return command_mget(client, args, argc, request_length,
+						response_length, false);
+	}
+
+	return execute_protocol_command(args, argc, response_length, close_after);
 }
 
 static bool
@@ -935,7 +951,6 @@ source_row_json(TupleTableSlot *slot, TupleDesc descriptor, Datum row,
 {
 	MemoryContext old_context = CurrentMemoryContext;
 	MemoryContext temporary_context;
-	char	   *copy = NULL;
 	Size		raw_attribute_bytes = 0;
 	int		attribute_number;
 
@@ -986,6 +1001,8 @@ source_row_json(TupleTableSlot *slot, TupleDesc descriptor, Datum row,
 		rendered_length = VARSIZE_ANY_EXHDR(json_text);
 		if (rendered_length <= PGLC_RESPONSE_VALUE_MAX)
 		{
+			char	   *copy;
+
 			MemoryContextSwitchTo(result_context);
 			copy = palloc(rendered_length + 1);
 			memcpy(copy, rendered, rendered_length);
@@ -1003,7 +1020,7 @@ source_row_json(TupleTableSlot *slot, TupleDesc descriptor, Datum row,
 	}
 	PG_END_TRY();
 	MemoryContextDelete(temporary_context);
-	return copy != NULL;
+	return *json != NULL;
 }
 
 void
@@ -1059,7 +1076,7 @@ begin_mget_spi_transaction(int statement_timeout_ms,
 							 PgLocalCacheMapping *single_mapping,
 							 bool *relation_locked)
 {
-	MemoryContext caller_context = CurrentMemoryContext;
+	MemoryContext volatile caller_context = CurrentMemoryContext;
 	Oid			relation_oids[PGLC_MGET_MAX_KEYS];
 	int			relation_count = 0;
 	int			item_index;
@@ -1184,7 +1201,7 @@ note_resp_cache_lookup(bool hit, bool negative)
 			&pglc_shared->stats_shards[worker_slot].cache_misses, 1);
 }
 
-static bool
+static PgLocalCacheMgetLookupResult
 mget_quiet_lookup(PgLocalCacheMgetItem *item, bool count_lookup)
 {
 	char		cached_value[PGLC_VALUE_MAX];
@@ -1209,7 +1226,7 @@ mget_quiet_lookup(PgLocalCacheMgetItem *item, bool count_lookup)
 			item->result_ready = true;
 			item->response_element = pglc_resp_null(
 				&item->response_element_length);
-			return true;
+			return PGLC_MGET_LOOKUP_HIT;
 		}
 		if (cached_row_json(item->mapping, cached_value, cached_length,
 							&item->json,
@@ -1222,7 +1239,7 @@ mget_quiet_lookup(PgLocalCacheMgetItem *item, bool count_lookup)
 			item->result_ready = true;
 			item->response_element = pglc_resp_bulk(item->json,
 				item->json_length, &item->response_element_length);
-			return true;
+			return PGLC_MGET_LOOKUP_HIT;
 		}
 
 		/* Corrupt or descriptor-stale payloads are never exposed. */
@@ -1234,7 +1251,7 @@ mget_quiet_lookup(PgLocalCacheMgetItem *item, bool count_lookup)
 	}
 	if (count_lookup)
 		note_resp_cache_lookup(false, false);
-	return false;
+	return hit ? PGLC_MGET_LOOKUP_STALE : PGLC_MGET_LOOKUP_MISS;
 }
 
 static void
@@ -1288,9 +1305,10 @@ mget_account_result(PgLocalCacheMgetItem *item, Size *response_size)
 }
 
 static void
-mget_read_one(PgLocalCacheMgetItem *item, MemoryContext result_context)
+mget_read_one(PgLocalCacheMgetItem *item, MemoryContext result_context,
+			  char *payload_scratch)
 {
-	char		cached_value[PGLC_VALUE_MAX];
+	char	   *cached_value = item->payload != NULL ? item->payload : payload_scratch;
 	Size		database_payload_length = 0;
 	bool		database_payload_cacheable = false;
 
@@ -1337,13 +1355,16 @@ mget_read_one(PgLocalCacheMgetItem *item, MemoryContext result_context)
 			(uint32) item->mapping->row_desc->natts,
 			item->mapping->row_descriptor_fingerprint,
 			rendered_json, rendered_json_length,
-			cached_value, sizeof(cached_value), &database_payload_length);
+			cached_value, PGLC_VALUE_MAX, &database_payload_length);
 		ExecDropSingleTupleTableSlot(row_slot);
 		if (database_payload_cacheable)
 		{
-			item->payload = MemoryContextAlloc(result_context,
-										 database_payload_length);
-			memcpy(item->payload, cached_value, database_payload_length);
+			if (item->payload == NULL)
+			{
+				item->payload = MemoryContextAlloc(result_context,
+												   database_payload_length);
+				memcpy(item->payload, cached_value, database_payload_length);
+			}
 			item->payload_length = database_payload_length;
 			item->payload_cacheable = true;
 		}
@@ -1361,156 +1382,95 @@ mget_read_one(PgLocalCacheMgetItem *item, MemoryContext result_context)
 	}
 }
 
+/* The batch already counted this deferred item as a waiter. */
+static void
+mget_wait_for_claim(PgLocalCacheMgetItem *item, TimestampTz deadline,
+					const char *deadline_error)
+{
+	TimestampTz wait_started = GetCurrentTimestamp();
+	int			retry_count = 0;
+
+	for (;;)
+	{
+		PgLocalCacheLoadClaim claim;
+		PgLocalCacheMgetLookupResult lookup;
+
+		if (deadline != 0 && GetCurrentTimestamp() >= deadline)
+		{
+			item->response_element = pglc_resp_error(deadline_error,
+													 &item->response_element_length);
+			return;
+		}
+		claim = pglc_cache_claim_load(item->mapping, item->canonical,
+									 &item->token, &item->load_id);
+		if (claim == PGLC_LOAD_OWNER)
+		{
+			item->owns_load = true;
+			return;
+		}
+		if (claim == PGLC_LOAD_BYPASS)
+			return;
+		if (claim == PGLC_LOAD_RETRY && ++retry_count >= PGLC_MAX_LOAD_RETRIES)
+			return;
+
+		lookup = mget_quiet_lookup(item, false);
+		if (lookup == PGLC_MGET_LOOKUP_HIT)
+			return;
+		if (lookup == PGLC_MGET_LOOKUP_STALE &&
+			deadline != 0 && GetCurrentTimestamp() >= deadline)
+			return;
+		if (TimestampDifferenceExceeds(wait_started, GetCurrentTimestamp(),
+									   pglc_singleflight_wait_ms))
+		{
+			if (claim == PGLC_LOAD_WAIT)
+				pglc_note_singleflight_timeout();
+			return;
+		}
+		if (lookup == PGLC_MGET_LOOKUP_STALE || claim == PGLC_LOAD_RETRY)
+			continue;
+
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 1L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
 static char *
-command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
-					Datum *key_values, TimestampTz deadline,
-					const char *deadline_error,
-					bool waiter_already_counted,
-					bool *relation_locked,
-					Size *response_length)
+command_mget_one(const PgLocalCacheMgetItem *deferred_item, TimestampTz deadline,
+				 const char *deadline_error, bool *relation_locked,
+				 Size *response_length)
 {
 	char		cached_value[PGLC_VALUE_MAX];
-	Size		cached_length;
-	bool		negative;
-	TransactionId source_xmin;
+	PgLocalCacheMgetItem item = {
+		.mapping = deferred_item->mapping,
+		.canonical = deferred_item->canonical,
+		.payload = cached_value
+	};
 	PgLocalCacheReadToken token;
-	bool		cache_enabled;
-	bool		hit;
-	bool		owns_load = false;
-	bool		waiter_counted = waiter_already_counted;
-	uint64		load_id = 0;
-	TimestampTz wait_started;
-	int			retry_count = 0;
-	char	   *database_value = NULL;
-	Size		database_value_length = 0;
-	Size		database_payload_length = 0;
-	bool		database_payload_cacheable = false;
-	TransactionId database_xmin = InvalidTransactionId;
-	MemoryContext transaction_context;
+	uint64		load_id;
+	volatile bool owns_load = false;
+	char	   *volatile json = NULL;
+	volatile Size json_length = 0;
 	MemoryContext result_context = CurrentMemoryContext;
-	int			statement_timeout_ms = pglc_statement_timeout_ms;
+	volatile int statement_timeout_ms = pglc_statement_timeout_ms;
 
 	if (deadline != 0 && GetCurrentTimestamp() >= deadline)
 		return pglc_resp_error(deadline_error, response_length);
 
-	cache_enabled = pglc_cache_is_enabled();
-	if (cache_enabled)
+	item.cache_enabled = pglc_cache_is_enabled();
+	if (item.cache_enabled &&
+		mget_quiet_lookup(&item, true) != PGLC_MGET_LOOKUP_HIT)
+		mget_wait_for_claim(&item, deadline, deadline_error);
+	if (item.response_element != NULL)
 	{
-		hit = pglc_cache_lookup_quiet(mapping, canonical,
-									 cached_value, sizeof(cached_value),
-									 &cached_length, &negative, &source_xmin,
-									 &token);
-		if (hit)
-		{
-			if (negative)
-			{
-				note_resp_cache_lookup(true, true);
-				return pglc_resp_null(response_length);
-			}
-			{
-				char	   *json;
-				Size		json_length;
-
-				if (cached_row_json(mapping, cached_value, cached_length,
-									&json, &json_length))
-				{
-					note_resp_cache_lookup(true, false);
-					return pglc_resp_bulk(json, json_length, response_length);
-				}
-
-				/* Corrupt or descriptor-stale payloads are never exposed. */
-				(void) pglc_cache_invalidate_key(mapping, canonical);
-				(void) pglc_cache_lookup_quiet(mapping, canonical,
-										  cached_value, sizeof(cached_value),
-										  &cached_length, &negative, &source_xmin,
-										  &token);
-			}
-		}
-		note_resp_cache_lookup(false, false);
-
-		wait_started = GetCurrentTimestamp();
-		for (;;)
-		{
-			PgLocalCacheLoadClaim claim;
-
-			if (deadline != 0 && GetCurrentTimestamp() >= deadline)
-				return pglc_resp_error(deadline_error, response_length);
-			claim = pglc_cache_claim_load(mapping, canonical, &token, &load_id);
-
-			if (claim == PGLC_LOAD_OWNER)
-			{
-				owns_load = true;
-				break;
-			}
-			if (claim == PGLC_LOAD_BYPASS)
-				break;
-			if (claim == PGLC_LOAD_WAIT && !waiter_counted)
-			{
-				pglc_note_singleflight_waiter();
-				waiter_counted = true;
-			}
-			if (claim == PGLC_LOAD_RETRY &&
-				++retry_count >= PGLC_MAX_LOAD_RETRIES)
-				break;
-
-			hit = pglc_cache_lookup_quiet(mapping, canonical,
-										 cached_value, sizeof(cached_value),
-										 &cached_length, &negative, &source_xmin,
-										 &token);
-			if (hit)
-			{
-				if (negative)
-				{
-					pglc_note_singleflight_reuse();
-					return pglc_resp_null(response_length);
-				}
-				{
-					char	   *json;
-					Size		json_length;
-
-					if (cached_row_json(mapping, cached_value, cached_length,
-										&json, &json_length))
-					{
-						pglc_note_singleflight_reuse();
-						return pglc_resp_bulk(json, json_length,
-										  response_length);
-					}
-					(void) pglc_cache_invalidate_key(mapping, canonical);
-					(void) pglc_cache_lookup_quiet(mapping, canonical,
-										  cached_value, sizeof(cached_value),
-										  &cached_length, &negative,
-										  &source_xmin, &token);
-					if (deadline != 0 && GetCurrentTimestamp() >= deadline)
-						break;
-					if (TimestampDifferenceExceeds(wait_started,
-											   GetCurrentTimestamp(),
-											   pglc_singleflight_wait_ms))
-					{
-						if (claim == PGLC_LOAD_WAIT)
-							pglc_note_singleflight_timeout();
-						break;
-					}
-					continue;
-				}
-			}
-			if (TimestampDifferenceExceeds(wait_started, GetCurrentTimestamp(),
-									   pglc_singleflight_wait_ms))
-			{
-				if (claim == PGLC_LOAD_WAIT)
-				{
-					pglc_note_singleflight_timeout();
-				}
-				break;
-			}
-			if (claim == PGLC_LOAD_RETRY)
-				continue;
-			(void) WaitLatch(MyLatch,
-							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-							 1L, PG_WAIT_EXTENSION);
-			ResetLatch(MyLatch);
-			CHECK_FOR_INTERRUPTS();
-		}
+		*response_length = item.response_element_length;
+		return item.response_element;
 	}
+	owns_load = item.owns_load;
+	token = item.token;
+	load_id = item.load_id;
 	if (deadline != 0)
 	{
 		long		remaining_ms = TimestampDifferenceMilliseconds(
@@ -1519,127 +1479,340 @@ command_mget_one(PgLocalCacheMapping *mapping, const char *canonical,
 		if (remaining_ms <= 0)
 		{
 			if (owns_load)
-				pglc_cache_release_load(mapping, canonical, &token, load_id);
+				pglc_cache_release_load(item.mapping, item.canonical, &token, load_id);
 			return pglc_resp_error(deadline_error, response_length);
 		}
 		statement_timeout_ms = (int) Min((long) pglc_statement_timeout_ms,
 										 remaining_ms);
 	}
 
+	memcpy(item.key_values, deferred_item->key_values, sizeof(item.key_values));
 	*relation_locked = false;
 	PG_TRY();
 	{
+		MemoryContext transaction_context;
+
 		transaction_context = begin_mget_spi_transaction(statement_timeout_ms,
-												 NULL, 0, mapping,
-												 relation_locked);
-		if (transaction_context == NULL)
+													 NULL, 0, item.mapping,
+													 relation_locked);
+		if (transaction_context != NULL)
 		{
-			if (owns_load)
-			{
-				pglc_cache_release_load(mapping, canonical, &token, load_id);
-				owns_load = false;
-			}
-		}
-		else
-		{
-		ensure_mapping_current(mapping);
-		pg_atomic_fetch_add_u64(
-			&pglc_shared->stats_shards[worker_slot].pass_to_main, 1);
-		if (SPI_execute_plan(mapping->get_plan, key_values, NULL, true, 1) !=
-			SPI_OK_SELECT)
-			elog(ERROR, "pg_local_cache MGET plan failed");
-		ensure_mapping_current(mapping);
-		if (SPI_processed == 1)
-		{
-			bool		xmin_is_null;
-			Datum		xmin_value;
-			int			xmin_column = 2;
+			mget_read_one(&item, result_context, NULL);
+			commit_spi_transaction(transaction_context);
+			pglc_note_database_read();
 
-			{
-				bool		row_is_null;
-				Datum		row_value = SPI_getbinval(SPI_tuptable->vals[0],
-					SPI_tuptable->tupdesc, 1, &row_is_null);
-				TupleTableSlot *row_slot;
-				char	   *rendered_json;
-				Size		rendered_json_length;
-
-				if (row_is_null)
-					elog(ERROR, "pg_local_cache whole row unexpectedly became NULL");
-				row_slot = MakeSingleTupleTableSlot(mapping->row_desc,
-												&TTSOpsVirtual);
-				ExecStoreHeapTupleDatum(row_value, row_slot);
-				if (!source_row_json(row_slot, mapping->row_desc,
-								  row_value, result_context,
-								  &rendered_json, &rendered_json_length))
-					ereport(ERROR,
-							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-							 errmsg("row JSON exceeds the RESP limit of %d bytes",
-									PGLC_RESPONSE_VALUE_MAX)));
-				database_payload_cacheable = pglc_row_payload_encode(
-					mapping->row_desc->tdtypeid,
-					mapping->row_desc->tdtypmod,
-					(uint32) mapping->row_desc->natts,
-					mapping->row_descriptor_fingerprint,
-					rendered_json, rendered_json_length,
-					cached_value, sizeof(cached_value),
-					&database_payload_length);
-				ExecDropSingleTupleTableSlot(row_slot);
-				database_value_length = rendered_json_length;
-				database_value = MemoryContextAlloc(
-					result_context, database_value_length + 1);
-				memcpy(database_value, rendered_json, database_value_length);
-				database_value[database_value_length] = '\0';
-			}
-			xmin_value = SPI_getbinval(SPI_tuptable->vals[0],
-									   SPI_tuptable->tupdesc, xmin_column,
-									   &xmin_is_null);
-			if (xmin_is_null)
-				elog(ERROR, "pg_local_cache row xmin unexpectedly became NULL");
-			database_xmin = (TransactionId) DatumGetUInt32(xmin_value);
-		}
-		commit_spi_transaction(transaction_context);
-		pglc_note_database_read();
-
-		/* Only a load owner can publish this read. */
-		if (cache_enabled && owns_load)
-		{
-			if (database_value == NULL)
-				pglc_cache_store(mapping, canonical, &token, NULL, 0, true,
-								 load_id,
-								 InvalidTransactionId);
-			else if (database_payload_cacheable)
-				pglc_cache_store(mapping, canonical, &token,
-								 cached_value, database_payload_length, false,
-								 load_id,
-								 database_xmin);
+			if (item.cache_enabled && owns_load && item.null_result)
+				pglc_cache_store(item.mapping, item.canonical, &token, NULL, 0,
+								 true, load_id, InvalidTransactionId);
+			else if (item.cache_enabled && owns_load && item.payload_cacheable)
+				pglc_cache_store(item.mapping, item.canonical, &token, item.payload,
+								 item.payload_length, false, load_id, item.database_xmin);
+			json = item.json;
+			json_length = item.json_length;
 		}
 		if (owns_load)
 		{
-			pglc_cache_release_load(mapping, canonical, &token, load_id);
+			pglc_cache_release_load(item.mapping, item.canonical, &token, load_id);
 			owns_load = false;
-		}
 		}
 	}
 	PG_CATCH();
 	{
 		if (owns_load)
-			pglc_cache_release_load(mapping, canonical, &token, load_id);
+			pglc_cache_release_load(deferred_item->mapping, deferred_item->canonical,
+									&token, load_id);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 	if (*relation_locked)
 		return NULL;
-
-	if (database_value == NULL)
+	if (json == NULL)
 		return pglc_resp_null(response_length);
+	return pglc_resp_bulk(json, json_length, response_length);
+}
 
-	return pglc_resp_bulk(database_value, database_value_length,
-						 response_length);
+static bool
+mget_collect_unique_items(const PgLocalCacheRespArg *keys, int key_count,
+						  PgLocalCacheMgetItem *items, int *slot_items,
+						  int *item_count, char **key_error)
+{
+	int			key_index;
+
+	for (key_index = 0; key_index < key_count; key_index++)
+	{
+		PgLocalCacheMapping *mapping;
+		char	   *raw_key;
+		char	   *canonical;
+		Datum		key_values[PGLC_MAX_KEY_COLUMNS];
+		int			item_index;
+
+		*key_error = NULL;
+		if (!resolve_wire_key(&keys[key_index], &mapping, &raw_key, key_error) ||
+			!canonicalize_key(mapping, raw_key, key_values, &canonical, key_error))
+			return false;
+
+		for (item_index = 0; item_index < *item_count; item_index++)
+		{
+			if (items[item_index].mapping->relation_oid == mapping->relation_oid &&
+				strcmp(items[item_index].mapping->nspace, mapping->nspace) == 0 &&
+				strcmp(items[item_index].canonical, canonical) == 0)
+				break;
+		}
+		if (item_index == *item_count)
+		{
+			items[item_index].mapping = mapping;
+			items[item_index].canonical = canonical;
+			memcpy(items[item_index].key_values, key_values,
+				   sizeof(items[item_index].key_values));
+			items[item_index].cache_enabled = pglc_cache_is_enabled();
+			(*item_count)++;
+		}
+		slot_items[key_index] = item_index;
+		items[item_index].response_slots++;
+	}
+	return true;
+}
+
+static PgLocalCacheMgetFailureCode
+mget_claim_item(PgLocalCacheMgetItem *item, TimestampTz deadline,
+				Size *response_size)
+{
+	TimestampTz claim_started = GetCurrentTimestamp();
+	int			retry_count = 0;
+
+	if (item->result_ready || !item->cache_enabled)
+		return PGLC_MGET_FAIL_NONE;
+
+	for (;;)
+	{
+		PgLocalCacheLoadClaim claim;
+
+		if (GetCurrentTimestamp() >= deadline)
+			return PGLC_MGET_FAIL_DEADLINE;
+		if (retry_count > 0 &&
+			TimestampDifferenceExceeds(claim_started, GetCurrentTimestamp(),
+									   pglc_singleflight_wait_ms))
+			break;
+		claim = pglc_cache_claim_load(item->mapping, item->canonical,
+									 &item->token, &item->load_id);
+		if (claim == PGLC_LOAD_OWNER)
+		{
+			item->owns_load = true;
+			break;
+		}
+		if (claim == PGLC_LOAD_BYPASS)
+			break;
+		if (claim == PGLC_LOAD_WAIT)
+		{
+			item->deferred = true;
+			pglc_note_singleflight_waiter();
+			break;
+		}
+		if (++retry_count >= PGLC_MAX_LOAD_RETRIES)
+			break;
+
+		/* RETRY only: refresh quietly before retrying the non-blocking claim. */
+		if (mget_quiet_lookup(item, false) != PGLC_MGET_LOOKUP_HIT)
+			continue;
+		if (!mget_account_result(item, response_size))
+			return PGLC_MGET_FAIL_RESPONSE_LIMIT;
+		break;
+	}
+	return PGLC_MGET_FAIL_NONE;
+}
+
+/* Claim every miss first. WAIT entries are deferred. */
+static PgLocalCacheMgetFailureCode
+mget_claim_misses(PgLocalCacheMgetItem *items, int item_count,
+				  TimestampTz deadline, Size *response_size)
+{
+	int			item_index;
+
+	for (item_index = 0; item_index < item_count; item_index++)
+	{
+		PgLocalCacheMgetFailureCode failure;
+
+		failure = mget_claim_item(&items[item_index], deadline, response_size);
+		if (failure != PGLC_MGET_FAIL_NONE)
+			return failure;
+	}
+	return PGLC_MGET_FAIL_NONE;
+}
+
+static MemoryContext
+mget_begin_spi_reads(PgLocalCacheMgetItem *items, int item_count,
+					 TimestampTz deadline, PgLocalCacheMgetFailureCode *failure,
+					 bool *relation_blocked)
+{
+	int			item_index;
+	long		remaining_ms;
+	int			statement_timeout_ms;
+	MemoryContext transaction_context;
+
+	*failure = PGLC_MGET_FAIL_NONE;
+	*relation_blocked = false;
+	for (item_index = 0; item_index < item_count; item_index++)
+		if (!items[item_index].result_ready && !items[item_index].deferred)
+			break;
+	if (item_index == item_count)
+		return NULL;
+
+	remaining_ms = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+	if (remaining_ms <= 0)
+	{
+		*failure = PGLC_MGET_FAIL_DEADLINE;
+		return NULL;
+	}
+	statement_timeout_ms = (int) Min((long) pglc_statement_timeout_ms, remaining_ms);
+	transaction_context = begin_mget_spi_transaction(statement_timeout_ms, items,
+													item_count, NULL, relation_blocked);
+	if (transaction_context == NULL)
+		*relation_blocked = true;
+	return transaction_context;
+}
+
+static PgLocalCacheMgetFailureCode
+mget_run_spi_reads(PgLocalCacheMgetItem *items, int item_count,
+				   TimestampTz deadline, MemoryContext result_context,
+				   Size *response_size)
+{
+	char		cached_value[PGLC_VALUE_MAX];
+	int			item_index;
+
+	for (item_index = 0; item_index < item_count; item_index++)
+	{
+		PgLocalCacheMgetItem *item = &items[item_index];
+
+		if (item->result_ready || item->deferred)
+			continue;
+		if (GetCurrentTimestamp() >= deadline)
+			return PGLC_MGET_FAIL_DEADLINE;
+		mget_read_one(item, result_context, cached_value);
+		if (!mget_account_result(item, response_size))
+			return PGLC_MGET_FAIL_RESPONSE_LIMIT;
+	}
+	return PGLC_MGET_FAIL_NONE;
+}
+
+static PgLocalCacheMgetFailureCode
+mget_finalize_db_reads(PgLocalCacheMgetItem *items, int item_count,
+					   PgLocalCacheMgetFailureCode failure, TimestampTz deadline)
+{
+	int			item_index;
+
+	for (item_index = 0; item_index < item_count; item_index++)
+	{
+		PgLocalCacheMgetItem *item = &items[item_index];
+
+		if (!item->database_read)
+			continue;
+		pglc_note_database_read();
+		if (failure != PGLC_MGET_FAIL_NONE)
+			continue;
+		if (item->null_result)
+			item->response_element = pglc_resp_null(&item->response_element_length);
+		else
+			item->response_element = pglc_resp_bulk(item->json, item->json_length,
+												   &item->response_element_length);
+	}
+	if (failure == PGLC_MGET_FAIL_NONE && GetCurrentTimestamp() >= deadline)
+		return PGLC_MGET_FAIL_DEADLINE;
+	return failure;
+}
+
+static void
+mget_store_owned_items(PgLocalCacheMgetItem *items, int item_count)
+{
+	int			item_index;
+
+	for (item_index = 0; item_index < item_count; item_index++)
+	{
+		PgLocalCacheMgetItem *item = &items[item_index];
+		bool		stored = false;
+
+		if (!item->owns_load)
+			continue;
+		if (item->null_result)
+			stored = pglc_cache_store(item->mapping, item->canonical,
+									  &item->token, NULL, 0, true, item->load_id,
+									  InvalidTransactionId);
+		else if (item->payload_cacheable)
+			stored = pglc_cache_store(item->mapping, item->canonical,
+									  &item->token, item->payload, item->payload_length,
+									  false, item->load_id, item->database_xmin);
+		if (!stored)
+			pglc_cache_release_load(item->mapping, item->canonical,
+									&item->token, item->load_id);
+		item->owns_load = false;
+	}
+}
+
+static PgLocalCacheMgetFailureCode
+mget_resolve_deferred_items(PgLocalCacheMgetItem *items, int item_count,
+							TimestampTz deadline, const char *deadline_error,
+							Size *response_size, bool *relation_blocked,
+							PgLocalCacheMgetItem **error_item)
+{
+	int			item_index;
+
+	for (item_index = 0; item_index < item_count; item_index++)
+	{
+		PgLocalCacheMgetItem *item = &items[item_index];
+
+		if (!item->deferred)
+			continue;
+		if (GetCurrentTimestamp() >= deadline)
+			return PGLC_MGET_FAIL_DEADLINE;
+		item->response_element = command_mget_one(item, deadline, deadline_error,
+												  relation_blocked,
+												  &item->response_element_length);
+		if (*relation_blocked)
+			break;
+		if (item->response_element_length > 0 && item->response_element[0] == '-')
+		{
+			*error_item = item;
+			break;
+		}
+		item->result_ready = true;
+		if (!mget_account_result(item, response_size))
+			return PGLC_MGET_FAIL_RESPONSE_LIMIT;
+	}
+	return PGLC_MGET_FAIL_NONE;
+}
+
+static char *
+mget_build_response(PgLocalCacheMgetItem *items, int item_count,
+					const int *slot_items, int key_count, bool single_reply,
+					Size *response_length)
+{
+	StringInfoData response;
+	int			key_index;
+
+	initStringInfo(&response);
+	if (!single_reply)
+		appendStringInfo(&response, "*%d\r\n", key_count);
+	for (key_index = 0; key_index < key_count; key_index++)
+	{
+		PgLocalCacheMgetItem *item = &items[slot_items[key_index]];
+
+		if (!item->result_ready || item->response_element == NULL)
+			elog(ERROR, "pg_local_cache MGET result was not prepared");
+		if (item->response_element_length > PGLC_RESPONSE_MAX ||
+			(Size) response.len > PGLC_RESPONSE_MAX - item->response_element_length)
+		{
+			mget_release_claims(items, item_count);
+			return pglc_resp_error("ERR response exceeds limit", response_length);
+		}
+		appendBinaryStringInfo(&response, item->response_element,
+							   (int) item->response_element_length);
+	}
+	*response_length = (Size) response.len;
+	return response.data;
 }
 
 static char *
 command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
-			Size request_length, Size *response_length, bool single_reply)
+			 Size request_length, Size *response_length, bool single_reply)
 {
 	int			key_count = argc - 1;
 	const char *deadline_error = single_reply ?
@@ -1650,65 +1823,32 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 	PgLocalCacheMgetItem *items;
 	int		   *slot_items;
 	int			item_count = 0;
-	int			key_index;
+	int			item_index;
+	char	   *key_error;
 	Size		response_size;
-	volatile bool failed = false;
+	volatile PgLocalCacheMgetFailureCode failure_code = PGLC_MGET_FAIL_NONE;
 	volatile bool relation_blocked = false;
-	volatile int failure_code = 0; /* 1 = deadline, 2 = response limit */
-	char	   * volatile command_error = NULL;
-	volatile Size command_error_length = 0;
+	PgLocalCacheMgetItem *volatile error_item = NULL;
 	MemoryContext volatile transaction_context = NULL;
 	MemoryContext result_context = CurrentMemoryContext;
-	StringInfoData response;
 
 	items = palloc0(mul_size(sizeof(*items), (Size) key_count));
 	slot_items = palloc(mul_size(sizeof(*slot_items), (Size) key_count));
-	for (key_index = 0; key_index < key_count; key_index++)
-	{
-		PgLocalCacheMapping *mapping;
-		char	   *raw_key;
-		char	   *canonical;
-		char	   *key_error = NULL;
-		Datum		key_values[PGLC_MAX_KEY_COLUMNS];
-		int			item_index;
-
-		if (!resolve_wire_key(&args[key_index + 1], &mapping,
-							  &raw_key, &key_error) ||
-			!canonicalize_key(mapping, raw_key, key_values, &canonical,
-							  &key_error))
-			return pglc_resp_error(key_error, response_length);
-
-		for (item_index = 0; item_index < item_count; item_index++)
-		{
-			if (items[item_index].mapping->relation_oid == mapping->relation_oid &&
-				strcmp(items[item_index].mapping->nspace, mapping->nspace) == 0 &&
-				strcmp(items[item_index].canonical, canonical) == 0)
-				break;
-		}
-		if (item_index == item_count)
-		{
-			items[item_index].mapping = mapping;
-			items[item_index].canonical = canonical;
-			memcpy(items[item_index].key_values, key_values,
-				   sizeof(items[item_index].key_values));
-			items[item_index].cache_enabled = pglc_cache_is_enabled();
-			item_count++;
-		}
-		slot_items[key_index] = item_index;
-		items[item_index].response_slots++;
-	}
+	if (!mget_collect_unique_items(&args[1], key_count, items, slot_items,
+								   &item_count, &key_error))
+		return pglc_resp_error(key_error, response_length);
 
 	if (!client->retrying_deferred_miss)
 		pg_atomic_fetch_add_u64(
 			&pglc_shared->stats_shards[worker_slot].client_mget_keys,
 			(uint64) key_count);
-	response_size = single_reply ?
-		0 : (1 + mget_decimal_digits((Size) key_count) + 2);
-	for (key_index = 0; key_index < item_count; key_index++)
+	response_size = single_reply ? 0 : (1 + mget_decimal_digits((Size) key_count) + 2);
+	for (item_index = 0; item_index < item_count; item_index++)
 	{
-		PgLocalCacheMgetItem *item = &items[key_index];
+		PgLocalCacheMgetItem *item = &items[item_index];
 
-		if (item->cache_enabled && mget_quiet_lookup(item, true) &&
+		if (item->cache_enabled &&
+			mget_quiet_lookup(item, true) == PGLC_MGET_LOOKUP_HIT &&
 			!mget_account_result(item, &response_size))
 		{
 			mget_release_claims(items, item_count);
@@ -1718,210 +1858,43 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 
 	PG_TRY();
 	{
-		int			item_index;
-		bool		have_database_reads = false;
-
-		/* Claim every miss first. WAIT entries are deferred; never wait here. */
-		for (item_index = 0; item_index < item_count && !failed; item_index++)
+		failure_code = mget_claim_misses(items, item_count, deadline, &response_size);
+		if (failure_code == PGLC_MGET_FAIL_NONE)
 		{
-			PgLocalCacheMgetItem *item = &items[item_index];
-			TimestampTz claim_started = GetCurrentTimestamp();
-			int			retry_count = 0;
+			PgLocalCacheMgetFailureCode start_failure;
+			bool		lock_failed;
 
-			if (item->result_ready || !item->cache_enabled)
-				continue;
-			for (;;)
-			{
-				PgLocalCacheLoadClaim claim;
-
-				if (GetCurrentTimestamp() >= deadline)
-				{
-					failed = true;
-					failure_code = 1;
-					break;
-				}
-				if (retry_count > 0 &&
-					TimestampDifferenceExceeds(claim_started,
-											   GetCurrentTimestamp(),
-											   pglc_singleflight_wait_ms))
-					break;
-				claim = pglc_cache_claim_load(item->mapping, item->canonical,
-												&item->token, &item->load_id);
-				if (claim == PGLC_LOAD_OWNER)
-				{
-					item->owns_load = true;
-					break;
-				}
-				if (claim == PGLC_LOAD_BYPASS)
-					break;
-				if (claim == PGLC_LOAD_WAIT)
-				{
-					item->deferred = true;
-					pglc_note_singleflight_waiter();
-					break;
-				}
-				if (++retry_count >= PGLC_MAX_LOAD_RETRIES)
-					break;
-
-				/* RETRY only: refresh quietly, then retry the non-blocking claim. */
-				if (mget_quiet_lookup(item, false))
-				{
-					if (!mget_account_result(item, &response_size))
-					{
-						failed = true;
-						failure_code = 2;
-					}
-					break;
-				}
-			}
+			transaction_context = mget_begin_spi_reads(items, item_count, deadline,
+														   &start_failure, &lock_failed);
+			failure_code = start_failure;
+			relation_blocked = lock_failed;
 		}
-
-		for (item_index = 0; item_index < item_count; item_index++)
-			if (!items[item_index].result_ready && !items[item_index].deferred)
-				have_database_reads = true;
-
-		if (!failed && have_database_reads)
+		if (transaction_context != NULL)
 		{
-			long		remaining_ms = TimestampDifferenceMilliseconds(
-				GetCurrentTimestamp(), deadline);
+			MemoryContext commit_context = (MemoryContext) transaction_context;
 
-			if (remaining_ms <= 0)
-			{
-				failed = true;
-				failure_code = 1;
-			}
-			else
-			{
-				int			statement_timeout_ms = (int) Min(
-					(long) pglc_statement_timeout_ms, remaining_ms);
-				bool		lock_failed = false;
-
-				transaction_context = begin_mget_spi_transaction(
-					statement_timeout_ms, items, item_count, NULL,
-					&lock_failed);
-				relation_blocked = lock_failed;
-				if (transaction_context == NULL)
-					relation_blocked = true;
-				else
-				{
-					for (item_index = 0; item_index < item_count; item_index++)
-					{
-						PgLocalCacheMgetItem *item = &items[item_index];
-
-						if (item->result_ready || item->deferred)
-							continue;
-						if (GetCurrentTimestamp() >= deadline)
-						{
-							failed = true;
-							failure_code = 1;
-							break;
-						}
-						mget_read_one(item, result_context);
-						if (!mget_account_result(item, &response_size))
-						{
-							failed = true;
-							failure_code = 2;
-							break;
-						}
-					}
-					{
-						MemoryContext commit_context =
-							(MemoryContext) transaction_context;
-
-						/* commit_spi_transaction aborts internally before rethrowing. */
-						transaction_context = NULL;
-						commit_spi_transaction(commit_context);
-					}
-					for (item_index = 0; item_index < item_count; item_index++)
-					{
-						PgLocalCacheMgetItem *item = &items[item_index];
-
-						if (!item->database_read)
-							continue;
-						pglc_note_database_read();
-						if (!failed)
-						{
-							if (item->null_result)
-								item->response_element = pglc_resp_null(
-										&item->response_element_length);
-							else
-								item->response_element = pglc_resp_bulk(
-										item->json, item->json_length,
-										&item->response_element_length);
-						}
-					}
-					if (!failed && GetCurrentTimestamp() >= deadline)
-					{
-						failed = true;
-						failure_code = 1;
-					}
-				}
-			}
+			failure_code = mget_run_spi_reads(items, item_count, deadline,
+											 result_context, &response_size);
+			/* commit_spi_transaction aborts internally before rethrowing. */
+			transaction_context = NULL;
+			commit_spi_transaction(commit_context);
+			failure_code = mget_finalize_db_reads(items, item_count, failure_code,
+												  deadline);
 		}
-
-		if (!failed)
-		{
-			for (item_index = 0; item_index < item_count; item_index++)
-			{
-				PgLocalCacheMgetItem *item = &items[item_index];
-				bool		stored = false;
-
-				if (!item->owns_load)
-					continue;
-				if (item->null_result)
-					stored = pglc_cache_store(item->mapping,
-						item->canonical, &item->token, NULL, 0, true,
-						item->load_id, InvalidTransactionId);
-				else if (item->payload_cacheable)
-					stored = pglc_cache_store(item->mapping,
-						item->canonical, &item->token, item->payload,
-						item->payload_length, false, item->load_id,
-						item->database_xmin);
-				if (!stored)
-					pglc_cache_release_load(item->mapping, item->canonical,
-										&item->token, item->load_id);
-				item->owns_load = false;
-			}
-		}
+		if (failure_code == PGLC_MGET_FAIL_NONE)
+			mget_store_owned_items(items, item_count);
 
 		/* WAIT handling starts only after every owner claim is stored/released. */
-		for (item_index = 0; item_index < item_count && !failed &&
-			 !relation_blocked; item_index++)
+		if (failure_code == PGLC_MGET_FAIL_NONE && !relation_blocked)
 		{
-			PgLocalCacheMgetItem *item = &items[item_index];
-			bool		single_relation_locked = false;
+			bool		lock_failed = false;
+			PgLocalCacheMgetItem *deferred_error = NULL;
 
-			if (!item->deferred)
-				continue;
-			if (GetCurrentTimestamp() >= deadline)
-			{
-				failed = true;
-				failure_code = 1;
-				break;
-			}
-			item->response_element = command_mget_one(
-				item->mapping, item->canonical, item->key_values,
-				deadline, deadline_error, true, &single_relation_locked,
-				&item->response_element_length);
-			if (single_relation_locked)
-			{
-				relation_blocked = true;
-				break;
-			}
-			if (item->response_element_length > 0 &&
-				item->response_element[0] == '-')
-			{
-				command_error = item->response_element;
-				command_error_length = item->response_element_length;
-				failed = true;
-				break;
-			}
-			item->result_ready = true;
-			if (!mget_account_result(item, &response_size))
-			{
-				failed = true;
-				failure_code = 2;
-			}
+			failure_code = mget_resolve_deferred_items(items, item_count, deadline,
+														   deadline_error, &response_size,
+														   &lock_failed, &deferred_error);
+			relation_blocked = lock_failed;
+			error_item = deferred_error;
 		}
 	}
 	PG_CATCH();
@@ -1938,7 +1911,7 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 
 		mget_release_claims(items, item_count);
 		deferred_result = enqueue_deferred_miss(client, request_length,
-											deadline, single_reply);
+												deadline, single_reply);
 		if (deferred_result == PGLC_DEFERRED_QUEUED)
 		{
 			*response_length = 0;
@@ -1946,51 +1919,28 @@ command_mget(PgLocalCacheClient *client, PgLocalCacheRespArg *args, int argc,
 		}
 		if (deferred_result == PGLC_DEFERRED_EXPIRED)
 			return pglc_resp_error(deadline_error, response_length);
-		return pglc_resp_error("ERR busy: relation locked, retry",
-							  response_length);
+		return pglc_resp_error("ERR busy: relation locked, retry", response_length);
 	}
 
-	if (failed)
+	if (error_item != NULL)
 	{
 		mget_release_claims(items, item_count);
-		if (command_error != NULL)
-		{
-			*response_length = command_error_length;
-			return command_error;
-		}
-		return pglc_resp_error(failure_code == 2 ?
-							   "ERR response exceeds limit" :
-							   deadline_error,
-							   response_length);
+		*response_length = error_item->response_element_length;
+		return error_item->response_element;
 	}
-	if (GetCurrentTimestamp() >= deadline)
+	if (failure_code == PGLC_MGET_FAIL_RESPONSE_LIMIT)
+	{
+		mget_release_claims(items, item_count);
+		return pglc_resp_error("ERR response exceeds limit", response_length);
+	}
+	if (failure_code == PGLC_MGET_FAIL_DEADLINE || GetCurrentTimestamp() >= deadline)
 	{
 		mget_release_claims(items, item_count);
 		return pglc_resp_error(deadline_error, response_length);
 	}
 
-	initStringInfo(&response);
-	if (!single_reply)
-		appendStringInfo(&response, "*%d\r\n", key_count);
-	for (key_index = 0; key_index < key_count; key_index++)
-	{
-		PgLocalCacheMgetItem *item = &items[slot_items[key_index]];
-
-		if (!item->result_ready || item->response_element == NULL)
-			elog(ERROR, "pg_local_cache MGET result was not prepared");
-		if (item->response_element_length > PGLC_RESPONSE_MAX ||
-			(Size) response.len > PGLC_RESPONSE_MAX -
-			item->response_element_length)
-		{
-			mget_release_claims(items, item_count);
-			return pglc_resp_error("ERR response exceeds limit",
-							  response_length);
-		}
-		appendBinaryStringInfo(&response, item->response_element,
-							   (int) item->response_element_length);
-	}
-	*response_length = (Size) response.len;
-	return response.data;
+	return mget_build_response(items, item_count, slot_items, key_count,
+							   single_reply, response_length);
 }
 
 static char *

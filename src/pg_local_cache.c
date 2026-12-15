@@ -120,11 +120,8 @@ static bool pglc_check_dirty_marker_memory_mb(int *newval, void **extra,
 static void pglc_resolve_dirty_marker_settings(void);
 
 static void
-pglc_define_gucs(void)
+pglc_define_tls_and_metadata_gucs(void)
 {
-	int			default_cache_entries = pglc_derive_default_cache_entries();
-
-	pglc_cache_entries = default_cache_entries;
 	DefineCustomBoolVariable("pg_local_cache.enabled",
 							 "Enable RESP cache lookups and fills.",
 							 NULL,
@@ -225,6 +222,11 @@ pglc_define_gucs(void)
 							   NULL,
 							   NULL);
 
+}
+
+static void
+pglc_define_capacity_gucs(int default_cache_entries)
+{
 	DefineCustomIntVariable("pg_local_cache.port",
 							"TCP port for the RESP2 listener; 0 disables it.",
 							NULL,
@@ -316,6 +318,11 @@ pglc_define_gucs(void)
 							NULL,
 							NULL);
 
+}
+
+static void
+pglc_define_timeout_and_limit_gucs(void)
+{
 	DefineCustomIntVariable("pg_local_cache.max_clients",
 							"Global maximum number of concurrent RESP clients.",
 							NULL,
@@ -446,6 +453,11 @@ pglc_define_gucs(void)
 							NULL,
 							NULL);
 
+}
+
+static void
+pglc_define_network_and_auth_gucs(void)
+{
 	DefineCustomStringVariable("pg_local_cache.bind_address",
 							   "IPv4 address for the RESP2 listener.",
 							   NULL,
@@ -511,8 +523,12 @@ pglc_define_gucs(void)
 							 NULL,
 							 NULL,
 							 NULL);
+}
 
 #ifdef PGLC_TEST_HOOKS
+static void
+pglc_define_test_hook_gucs(void)
+{
 	DefineCustomIntVariable("pg_local_cache.test_dirty_marker_limit",
 							"Test-only dirty-marker admission cap; zero disables it.",
 							NULL,
@@ -564,6 +580,21 @@ pglc_define_gucs(void)
 							NULL,
 							NULL,
 							NULL);
+}
+#endif
+
+static void
+pglc_define_gucs(void)
+{
+	int			default_cache_entries = pglc_derive_default_cache_entries();
+
+	pglc_cache_entries = default_cache_entries;
+	pglc_define_tls_and_metadata_gucs();
+	pglc_define_capacity_gucs(default_cache_entries);
+	pglc_define_timeout_and_limit_gucs();
+	pglc_define_network_and_auth_gucs();
+#ifdef PGLC_TEST_HOOKS
+	pglc_define_test_hook_gucs();
 #endif
 
 #if PG_VERSION_NUM >= 150000
@@ -1185,34 +1216,56 @@ pglc_shmem_request(void)
 }
 
 static void
-pglc_shmem_startup(void)
+pglc_init_worker_stats_shards(void)
 {
-	bool		found;
+	int			worker_index;
+	for (worker_index = 0; worker_index < PGLC_MAX_STATS_SHARDS;
+		 worker_index++)
+	{
+		PgLocalCacheWorkerStats *stats =
+			&pglc_shared->stats_shards[worker_index];
+
+		pg_atomic_init_u64(&stats->cache_hits, 0);
+		pg_atomic_init_u64(&stats->cache_misses, 0);
+		pg_atomic_init_u64(&stats->negative_hits, 0);
+		pg_atomic_init_u64(&stats->negative_writes, 0);
+		pg_atomic_init_u64(&stats->database_reads, 0);
+		pg_atomic_init_u64(&stats->client_requests, 0);
+		pg_atomic_init_u64(&stats->client_request_errors, 0);
+		pg_atomic_init_u64(&stats->client_mget_keys, 0);
+		pg_atomic_init_u64(&stats->fast_path_hits, 0);
+		pg_atomic_init_u64(&stats->fast_path_fallback_key_form, 0);
+		pg_atomic_init_u64(&stats->fast_path_fallback_mapping_shape, 0);
+		pg_atomic_init_u64(&stats->fast_path_fallback_multi_key, 0);
+		pg_atomic_init_u64(&stats->fast_path_fallback_cache_state, 0);
+		pg_atomic_init_u64(&stats->client_sets, 0);
+		pg_atomic_init_u64(&stats->client_dels, 0);
+		pg_atomic_init_u64(&stats->pass_to_main, 0);
+		pg_atomic_init_u64(&stats->database_writes, 0);
+		pg_atomic_init_u64(&stats->sql_sets, 0);
+		pg_atomic_init_u64(&stats->sql_dels, 0);
+		pg_atomic_init_u64(&stats->cache_admission_rejections, 0);
+		pg_atomic_init_u64(&stats->invalidations, 0);
+		pg_atomic_init_u64(&stats->key_invalidations, 0);
+		pg_atomic_init_u64(&stats->table_invalidations, 0);
+		pg_atomic_init_u64(&stats->evictions, 0);
+		pg_atomic_init_u64(&stats->singleflight_leaders, 0);
+		pg_atomic_init_u64(&stats->singleflight_waiters, 0);
+		pg_atomic_init_u64(&stats->singleflight_reuses, 0);
+		pg_atomic_init_u64(&stats->singleflight_timeouts, 0);
+	}
+}
+
+static bool
+pglc_init_shared_state(int partitions)
+{
+	int			worker_index;
+	int			partition;
 	bool		shared_found;
-	bool		storage_found;
-	HASHCTL		control;
-	int		worker_index;
-	int		partition;
-	int			partitions = pglc_cache_partition_count();
-	uint32		pages_per_partition = pglc_arena_pages_per_partition();
-	uint32		marker_key_slots = (uint32) Min(
-			(Size) pglc_effective_dirty_marker_entries,
-			mul_size((Size) pglc_effective_dirty_marker_memory_mb,
-					 (Size) 1024 * 1024) /
-			PGLC_KEY_MAX);
-	Size		offset = 0;
-	PglcArenaPage *all_pages;
-	char	   *all_arena_memory;
-
-	if (previous_shmem_startup_hook)
-		previous_shmem_startup_hook();
-
-	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
 	pglc_shared = ShmemInitStruct("pg_local_cache shared state",
 								 sizeof(PgLocalCacheSharedState),
 								 &shared_found);
-	found = shared_found;
 	if (!shared_found)
 	{
 		memset(pglc_shared, 0, sizeof(PgLocalCacheSharedState));
@@ -1287,47 +1340,22 @@ pglc_shmem_startup(void)
 		pglc_shared->test_pause.generation = 0;
 		pg_atomic_init_u64(&pglc_shared->test_partition_lock_violations, 0);
 #endif
-		for (worker_index = 0; worker_index < PGLC_MAX_STATS_SHARDS;
-			 worker_index++)
-		{
-			PgLocalCacheWorkerStats *stats =
-				&pglc_shared->stats_shards[worker_index];
-
-			pg_atomic_init_u64(&stats->cache_hits, 0);
-			pg_atomic_init_u64(&stats->cache_misses, 0);
-			pg_atomic_init_u64(&stats->negative_hits, 0);
-			pg_atomic_init_u64(&stats->negative_writes, 0);
-			pg_atomic_init_u64(&stats->database_reads, 0);
-			pg_atomic_init_u64(&stats->client_requests, 0);
-			pg_atomic_init_u64(&stats->client_request_errors, 0);
-			pg_atomic_init_u64(&stats->client_mget_keys, 0);
-			pg_atomic_init_u64(&stats->fast_path_hits, 0);
-			pg_atomic_init_u64(&stats->fast_path_fallback_key_form, 0);
-			pg_atomic_init_u64(&stats->fast_path_fallback_mapping_shape, 0);
-			pg_atomic_init_u64(&stats->fast_path_fallback_multi_key, 0);
-			pg_atomic_init_u64(&stats->fast_path_fallback_cache_state, 0);
-			pg_atomic_init_u64(&stats->client_sets, 0);
-			pg_atomic_init_u64(&stats->client_dels, 0);
-			pg_atomic_init_u64(&stats->pass_to_main, 0);
-			pg_atomic_init_u64(&stats->database_writes, 0);
-			pg_atomic_init_u64(&stats->sql_sets, 0);
-			pg_atomic_init_u64(&stats->sql_dels, 0);
-			pg_atomic_init_u64(&stats->cache_admission_rejections, 0);
-			pg_atomic_init_u64(&stats->invalidations, 0);
-			pg_atomic_init_u64(&stats->key_invalidations, 0);
-			pg_atomic_init_u64(&stats->table_invalidations, 0);
-			pg_atomic_init_u64(&stats->evictions, 0);
-			pg_atomic_init_u64(&stats->singleflight_leaders, 0);
-			pg_atomic_init_u64(&stats->singleflight_waiters, 0);
-			pg_atomic_init_u64(&stats->singleflight_reuses, 0);
-			pg_atomic_init_u64(&stats->singleflight_timeouts, 0);
-		}
+		pglc_init_worker_stats_shards();
 	}
+	return shared_found;
+}
+
+static bool
+pglc_init_partition_storage(Size *offset, bool shared_found,
+							uint32 pages_per_partition,
+							uint32 marker_key_slots, int partitions)
+{
+	bool		storage_found;
+	int			partition;
 
 	pglc_cache_storage = ShmemInitStruct("pg_local_cache cache storage",
-											 pglc_cache_storage_bytes(
-											 pages_per_partition),
-											 &storage_found);
+										pglc_cache_storage_bytes(pages_per_partition),
+										&storage_found);
 	if (shared_found != storage_found)
 		ereport(FATAL,
 				(errmsg("pg_local_cache shared-memory layout is incomplete")));
@@ -1348,23 +1376,23 @@ pglc_shmem_startup(void)
 		uint32		entry_index;
 
 		cache_partition->entries = pglc_storage_take(
-			&offset, mul_size((Size) capacity,
+			offset, mul_size((Size) capacity,
 							 sizeof(PgLocalCacheCacheEntry)));
 		cache_partition->index.buckets = pglc_storage_take(
-			&offset, mul_size((Size) bucket_count, sizeof(uint32)));
+			offset, mul_size((Size) bucket_count, sizeof(uint32)));
 		cache_partition->index.scratch = pglc_storage_take(
-			&offset, mul_size((Size) bucket_count, sizeof(uint32)));
+			offset, mul_size((Size) bucket_count, sizeof(uint32)));
 		cache_partition->markers = pglc_storage_take(
-			&offset, mul_size((Size) marker_capacity,
+			offset, mul_size((Size) marker_capacity,
 							 sizeof(PgLocalCacheDirtyMarker)));
 		cache_partition->marker_index.buckets = pglc_storage_take(
-			&offset, mul_size((Size) marker_bucket_count, sizeof(uint32)));
+			offset, mul_size((Size) marker_bucket_count, sizeof(uint32)));
 		cache_partition->marker_index.scratch = pglc_storage_take(
-			&offset, mul_size((Size) marker_bucket_count, sizeof(uint32)));
+			offset, mul_size((Size) marker_bucket_count, sizeof(uint32)));
 		cache_partition->marker_key_arena = pglc_storage_take(
-			&offset, mul_size((Size) key_capacity, PGLC_KEY_MAX));
+			offset, mul_size((Size) key_capacity, PGLC_KEY_MAX));
 		cache_partition->marker_key_free_next = pglc_storage_take(
-			&offset, mul_size((Size) key_capacity, sizeof(uint32)));
+			offset, mul_size((Size) key_capacity, sizeof(uint32)));
 		cache_partition->capacity = capacity;
 		cache_partition->marker_capacity = marker_capacity;
 		cache_partition->marker_key_capacity = key_capacity;
@@ -1404,12 +1432,23 @@ pglc_shmem_startup(void)
 			cache_partition->marker_count = 0;
 		}
 	}
-	(void) pglc_storage_take(&offset, MAXALIGN(64));
+	return storage_found;
+}
+
+static void
+pglc_init_partition_arenas(Size *offset, bool storage_found,
+						   uint32 pages_per_partition, int partitions)
+{
+	int			partition;
+	PglcArenaPage *all_pages;
+	char	   *all_arena_memory;
+
+	(void) pglc_storage_take(offset, MAXALIGN(64));
 	all_pages = pglc_storage_take(
-		&offset, mul_size(mul_size((Size) pages_per_partition,
+		offset, mul_size(mul_size((Size) pages_per_partition,
 									  (Size) partitions), sizeof(PglcArenaPage)));
 	all_arena_memory = pglc_storage_take(
-		&offset, mul_size(mul_size((Size) pages_per_partition,
+		offset, mul_size(mul_size((Size) pages_per_partition,
 								  (Size) partitions),
 						PGLC_ARENA_PAGE_SIZE));
 	for (partition = 0; partition < partitions; partition++)
@@ -1437,6 +1476,14 @@ pglc_shmem_startup(void)
 			cache_partition->arena.page_count = pages_per_partition;
 		}
 	}
+}
+
+static void
+pglc_init_relation_registry(void)
+{
+	bool		found;
+	HASHCTL		control;
+	int			partition;
 
 	pglc_relation_slots = ShmemInitStruct("pg_local_cache relation slots",
 											 mul_size((Size) pglc_relation_states,
@@ -1466,6 +1513,32 @@ pglc_shmem_startup(void)
 #endif
 									  &control,
 									  HASH_ELEM | HASH_BLOBS);
+}
 
+static void
+pglc_shmem_startup(void)
+{
+	bool		shared_found;
+	bool		storage_found;
+	int			partitions = pglc_cache_partition_count();
+	uint32		pages_per_partition = pglc_arena_pages_per_partition();
+	uint32		marker_key_slots = (uint32) Min(
+			(Size) pglc_effective_dirty_marker_entries,
+			mul_size((Size) pglc_effective_dirty_marker_memory_mb,
+					 (Size) 1024 * 1024) /
+			PGLC_KEY_MAX);
+	Size		offset = 0;
+
+	if (previous_shmem_startup_hook)
+		previous_shmem_startup_hook();
+
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	shared_found = pglc_init_shared_state(partitions);
+	storage_found = pglc_init_partition_storage(&offset, shared_found,
+											   pages_per_partition,
+											   marker_key_slots, partitions);
+	pglc_init_partition_arenas(&offset, storage_found, pages_per_partition,
+						partitions);
+	pglc_init_relation_registry();
 	LWLockRelease(AddinShmemInitLock);
 }
